@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>แปลมังงะ — สตูดิโอแปลการ์ตูน</title>
+  <link rel="stylesheet" href="/vendor/fontsource/noto-serif-thai/400.css">
+  <link rel="stylesheet" href="/vendor/fontsource/noto-serif-thai/700.css">
+  <link rel="stylesheet" href="/vendor/fontsource/mali/500.css">
+  <link rel="stylesheet" href="/vendor/fontsource/mali/700.css">
+  <link rel="stylesheet" href="/vendor/fontsource/kanit/600.css">
+  <link rel="stylesheet" href="/vendor/fontsource/kanit/700.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="tb-left">
+      <span class="logo-badge" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.6"/><path d="M21 15l-5-5L5 21"/></svg>
+      </span>
+      <div class="brand-text">
+        <div class="brand-line">
+          <strong>แปลมังงะ</strong>
+          <span class="ver">สตูดิโอ</span>
+        </div>
+        <small>แปลการ์ตูนออนไลน์บนเครื่องคุณ · รูปและข้อความไม่ถูกเก็บไว้บนเซิร์ฟเวอร์</small>
+      </div>
+    </div>
+    <div class="tb-right">
+      <button id="settingsBtn" class="gear-btn" type="button" title="ตั้งค่า AI: คีย์ API และโมเดล">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>
+        ตั้งค่า AI
+      </button>
+      <label class="lang-pill">
+        <span class="lang-dot" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14 0 18M12 3c-3 3.5-3 14 0 18"/></svg>
+        </span>
+        แปลเป็น
+        <select id="langSelect">
+          <option value="th" selected>ไทย</option>
+          <option value="en">อังกฤษ</option>
+          <option value="ja">ญี่ปุ่น</option>
+          <option value="zh">จีน</option>
+          <option value="ko">เกาหลี</option>
+        </select>
+      </label>
+    </div>
+  </header>
+
+  <div id="setupBanner" class="banner" hidden>
+    <div>
+      <strong>ยังไม่ได้ใส่ API key</strong> — กดปุ่ม <b>ตั้งค่า AI</b> ด้านบนขวาเพื่อเพิ่มคีย์
+      (ขอคีย์ฟรีได้ที่ <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>)
+      หรือจะใส่ <code>AI_API_KEY</code> ในไฟล์ <code>.env</code> แล้วรีสตาร์ตเซิร์ฟเวอร์ก็ได้ โมเดลที่ใช้อยู่: <code id="bannerModel"></code>
+      <button id="bannerSettingsBtn" class="banner-btn" type="button">เปิดการตั้งค่า</button>
+    </div>
+  </div>
+
+  <div id="homeView" class="home">
+    <div class="home-head">
+      <div class="home-title">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 4.5-9 4.5-9-4.5z"/><path d="M3 12l9 4.5 9-4.5M3 16.5L12 21l9-4.5"/></svg>
+        โครงการแปลมังงะในเครื่องของคุณ (<span id="projectCount">0</span> เรื่อง)
+      </div>
+      <button id="newProjectBtn" class="btn grad" type="button">＋ สร้างโปรเจกต์มังงะใหม่</button>
+    </div>
+    <div id="projectGrid" class="project-grid"></div>
+    <div id="projectEmpty" class="project-empty" hidden>
+      <span class="empty-ico" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="8.5" cy="10" r="1.4"/><path d="M21 16l-4.5-4.5L7 21"/></svg>
+      </span>
+      <strong>ยังไม่มีโปรเจกต์มังงะ</strong>
+      <p>กด “สร้างโปรเจกต์มังงะใหม่” ด้านบน เพื่อเริ่มแปลเรื่องแรก</p>
+    </div>
+  </div>
+
+  <div id="chaptersView" class="home" hidden>
+    <div class="home-head">
+      <div class="ch-head-left">
+        <button id="chBackBtn" class="round-btn" type="button" title="กลับไปหน้ารายการโปรเจกต์">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>
+        </button>
+        <div>
+          <div class="home-title" id="chaptersProjectName"></div>
+          <small class="ch-sub">รายการตอนในเรื่องนี้ (<b id="chaptersCountLabel">0</b> ตอน)</small>
+        </div>
+      </div>
+    </div>
+    <div class="ch-create">
+      <input id="chapterNameInput" type="text" maxlength="80" placeholder="ชื่อตอนใหม่ เช่น ตอนที่ 1" autocomplete="off">
+      <button id="createChapterBtn" class="btn grad" type="button">＋ สร้างตอน</button>
+    </div>
+    <div id="chapterGrid" class="chapter-grid"></div>
+    <div id="chapterEmpty" class="project-empty" hidden>
+      <strong>ยังไม่มีตอนในเรื่องนี้</strong>
+      <p>พิมพ์ชื่อตอนด้านบนแล้วกด “สร้างตอน” เพื่อเริ่มแปลหน้าแรก</p>
+    </div>
+  </div>
+
+  <div id="shell" class="shell" hidden>
+    <main class="main">
+      <div class="workbar">
+        <button id="backBtn" class="round-btn" type="button" title="กลับไปรายการตอน">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>
+        </button>
+        <div class="wb-title">
+          <strong id="chapterTitle">ตอนที่ 1</strong>
+          <small>มังงะและมังฮวาแปล • <b id="pageCount">0</b> หน้า</small>
+        </div>
+        <div class="wb-tools">
+          <button id="deletePageBtn" class="round-btn" type="button" title="ลบหน้าที่กำลังแก้อยู่">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>
+          </button>
+          <button id="mergeNextBtn" class="btn ghost wb-merge" type="button" title="รวมหน้านี้กับหน้าถัดไปเป็นภาพยาวภาพเดียว (กล่องข้อความของทั้งสองหน้าจะอยู่ต่อกัน)">รวมกับหน้าถัดไป</button>
+          <div class="zoom-box" role="group" aria-label="ย่อขยาย">
+            <button id="zoomOut" type="button" title="ย่อ">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6"/></svg>
+            </button>
+            <span id="zoomLabel">100%</span>
+            <button id="zoomIn" type="button" title="ขยาย">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6M11 8v6"/></svg>
+            </button>
+            <button id="zoomFit" type="button" title="พอดีหน้าจอ">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+            </button>
+          </div>
+          <label class="pill-toggle" title="สลับดูรูปต้นฉบับก่อนแปล">
+            <input type="checkbox" id="showOriginal">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+            แสดงแบบต้นฉบับ
+          </label>
+        </div>
+      </div>
+
+      <section class="viewer">
+        <div id="emptyState" class="empty">
+          <span class="empty-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a2 2 0 002 2h12a2 2 0 002-2v-3"/></svg>
+          </span>
+          <h2>ยินดีต้อนรับสู่สตูดิโอแปลมังงะ</h2>
+          <p>ตอนแปลมังงะนี้ยังไม่มีรูปภาพ กรุณาเลือกวิธีเพิ่มหน้ามังงะด้านล่างเพื่อเริ่มต้นการแปล</p>
+          <div class="empty-cards">
+            <label id="dropzone" class="empty-card" tabindex="0">
+              <input id="fileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+              <span class="ec-ico purple" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H7a2 2 0 00-2 2v16a2 2 0 002 2h10a2 2 0 002-2V7z"/><path d="M14 2v5h5M12 18v-6M9 15l3-3 3 3"/></svg>
+              </span>
+              <strong>อัปโหลดรูปภาพ</strong>
+              <small>เลือกรูปภาพหน้ามังงะจากเครื่องของคุณโดยตรง<br>(JPG, PNG, WebP) · หลายหน้าพร้อมกันได้</small>
+            </label>
+          </div>
+          <p class="fine">รูปจะถูกส่งไปยังผู้ให้บริการ AI เพื่อแปล ระบบนี้ไม่เก็บไฟล์หรือข้อความของคุณไว้บนเซิร์ฟเวอร์</p>
+        </div>
+
+        <div id="editor" class="editor" hidden>
+          <div class="hint">ทุกหน้าเรียงต่อกันเป็นเส้นเดียว เลื่อนลงได้เลย · คลิกที่ภาพหน้าไหนเพื่อแก้ไขหน้านั้น · คลิกในกล่องเพื่อแก้ข้อความ · ลากแถบ ⠿ ด้านบนเพื่อย้ายกล่อง · ลากมุมกล่องเพื่อขยายได้ทุกมุม · ลากปุ่ม ⟳ ด้านขวาเพื่อหมุนบับเบิล · กด × เพื่อลบกล่อง</div>
+          <div class="canvas-scroll" id="canvasScroll">
+            <div class="stage" id="stage"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <aside class="side">
+      <div class="card side-actions">
+        <button id="translateAllBtn" class="btn grad big" type="button" disabled>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
+          <span id="translateAllLabel">แปลทั้งตอน</span>
+        </button>
+        <div class="side-row">
+          <button id="retranslateBtn" class="btn text-purple" type="button" disabled>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></svg>
+            <span id="retranslateLabel">แปลเฉพาะหน้านี้</span>
+          </button>
+          <div class="export-wrap">
+            <button id="downloadPageBtn" class="btn green" type="button" disabled>
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 11l5 5 5-5M4 20h16"/></svg>
+              ส่งออก
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <div id="exportMenu" class="export-menu" hidden>
+              <div class="export-group">ภาพเดี่ยว (PNG ทีละภาพ)</div>
+              <button id="exportPngBtn" type="button">หน้านี้ (PNG)</button>
+              <button id="downloadAllBtn" type="button" disabled>ทุกหน้า (ZIP ของ PNG)</button>
+              <div class="export-group">เว็บตูน</div>
+              <button id="exportLongBtn" type="button" disabled>ทั้งเรื่องเป็นภาพยาวต่อกัน (PNG)</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button class="tab active" type="button" data-tab="boxes" role="tab">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 01-8 8H5l-2 2V12a8 8 0 018-8h2a8 8 0 018 8z"/></svg>
+          กล่องแปล<br><span>(<b id="boxTabCount">0</b>)</span>
+        </button>
+        <button class="tab" type="button" data-tab="memory" role="tab">ความจำ</button>
+        <button class="tab" type="button" data-tab="glossary" role="tab">คำศัพท์</button>
+        <button class="tab" type="button" data-tab="style" role="tab">สไตล์</button>
+      </div>
+
+      <div class="card side-panel">
+        <div class="tabpane" data-pane="boxes">
+          <div class="tip-box">
+            <span class="tip-ico">i</span>
+            คลิกกล่องในรูปเพื่อแก้ข้อความ ระบบจะแปลข้อความนั้นและจัดขนาดตัวอักษรให้พอดีกล่อง · ข้อความที่ AI จับไม่ครบ กด “คลีนเอง” แล้วลากกรอบบนรูปเพื่อลบ
+          </div>
+          <div class="pane-row">
+            <button id="addBoxBtn" class="btn ghost" type="button" disabled>＋ เพิ่มกล่อง</button>
+            <button id="pickTextBtn" class="btn ghost" type="button" disabled title="ลากกรอบรอบข้อความบนรูปที่ AI จับไม่ครบ ให้ AI อ่านข้อความและแปลให้">＋ สร้างบับเบิลจากรูป</button>
+            <button id="cleanToolBtn" class="btn ghost" type="button" disabled title="ลากกรอบบนรูปเพื่อคลีนข้อความที่ AI จับไม่ครบ">คลีนเอง</button>
+          </div>
+          <div id="bubbleTools" class="bubble-tools" hidden>
+            <div class="bt-head">ตั้งค่ากล่อง <span id="btTitle"></span></div>
+            <label class="bt-row">
+              <span>รูปทรงบับเบิล</span>
+              <select id="bubbleShape">
+                <option value="auto">อัตโนมัติ (ตามรูปเดิม)</option>
+                <option value="round">สี่เหลี่ยมมุมมน</option>
+                <option value="rect">สี่เหลี่ยมมุมฉาก</option>
+                <option value="pill">แคปซูล</option>
+                <option value="ellipse">วงรี</option>
+                <option value="cloud">เมฆ (ความคิด)</option>
+                <option value="burst">ระเบิด (เสียงดัง)</option>
+              </select>
+            </label>
+            <label class="bt-row">
+              <span>ฟอนต์ตัวอักษร</span>
+              <select id="bubbleFont">
+                <option value="">ตามต้นฉบับ (อัตโนมัติ)</option>
+                <option value="sans">Noto Sans Thai (เรียบ)</option>
+                <option value="serif">Noto Serif Thai (มีเชิง)</option>
+                <option value="hand">Mali (ลายมือ)</option>
+                <option value="display">Kanit (หัวกลม)</option>
+              </select>
+            </label>
+            <label class="bt-row">
+              <span>หมุนบับเบิล <output id="rotVal">0°</output></span>
+              <input id="rotRange" type="range" min="-180" max="180" step="1" value="0">
+            </label>
+            <label class="bt-row">
+              <span>เอียงซ้าย–ขวา <output id="skewXVal">0°</output></span>
+              <input id="skewXRange" type="range" min="-45" max="45" step="1" value="0">
+            </label>
+            <label class="bt-row">
+              <span>เอียงขึ้น–ลง <output id="skewYVal">0°</output></span>
+              <input id="skewYRange" type="range" min="-45" max="45" step="1" value="0">
+            </label>
+            <label class="bt-row">
+              <span>เอียงข้อความ <output id="angleVal">0°</output></span>
+              <input id="angleRange" type="range" min="-90" max="90" step="1" value="0">
+            </label>
+            <label class="bt-row">
+              <span>ขนาดข้อความ <output id="sizeVal">100%</output></span>
+              <input id="sizeRange" type="range" min="40" max="200" step="5" value="100">
+            </label>
+            <label class="bt-row">
+              <span>เลื่อนซ้าย–ขวา <output id="offXVal">0</output></span>
+              <input id="offXRange" type="range" min="-35" max="35" step="1" value="0">
+            </label>
+            <label class="bt-row">
+              <span>เลื่อนขึ้น–ลง <output id="offYVal">0</output></span>
+              <input id="offYRange" type="range" min="-35" max="35" step="1" value="0">
+            </label>
+            <div class="bt-sel">
+              <div class="bt-sel-head">คลุมดำตัวอักษรในกล่อง แล้วแก้เฉพาะส่วนที่เลือก</div>
+              <div class="bt-sel-row">
+                <label>สี <input id="selColor" type="color" value="#000000"></label>
+                <label>ขนาด
+                  <select id="selSize">
+                    <option value="">ตามกล่อง</option>
+                    <option value="60">60%</option>
+                    <option value="80">80%</option>
+                    <option value="100">100%</option>
+                    <option value="120">120%</option>
+                    <option value="150">150%</option>
+                    <option value="200">200%</option>
+                  </select>
+                </label>
+                <label>ฟอนต์
+                  <select id="selFont">
+                    <option value="">ตามกล่อง</option>
+                    <option value="sans">Noto Sans Thai</option>
+                    <option value="serif">Noto Serif Thai</option>
+                    <option value="hand">Mali</option>
+                    <option value="display">Kanit</option>
+                  </select>
+                </label>
+              </div>
+              <div class="bt-sel-row">
+                <button id="selBold" class="btn ghost" type="button">หนา</button>
+                <button id="selItalic" class="btn ghost" type="button">เอียง</button>
+                <button id="selReset" class="btn ghost" type="button" title="ล้างสี/ขนาด/ฟอนต์ที่แก้ไว้เฉพาะส่วนที่คลุมดำ">ล้างสไตล์ที่เลือก</button>
+              </div>
+            </div>
+            <div class="bt-actions">
+              <button id="pickColorBtn" class="btn ghost" type="button">ดูดสีจากรูป</button>
+              <button id="bubbleImgBtn" class="btn ghost" type="button">＋ ใส่รูปในกล่อง</button>
+              <button id="bubbleImgClearBtn" class="btn ghost" type="button" hidden>ลบรูป</button>
+              <button id="bubbleResetBtn" class="btn ghost" type="button">รีเซ็ตเอียง</button>
+              <button id="bubbleRecleanBtn" class="btn ghost" type="button" title="คลีนพื้นหลังของกล่องใหม่ให้เข้ากับตำแหน่งปัจจุบัน (สีไม่เพี้ยน)">เริ่มคลีนใหม่</button>
+              <button id="cleanBubbleBtn" class="btn ghost" type="button" title="ลากกรอบบนรูปเพื่อคลีนข้อความที่ AI จับไม่ครบ">คลีนเอง</button>
+              <input id="bubbleImgInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+            </div>
+          </div>
+          <div id="bubbleList" class="bubble-list"></div>
+        </div>
+        <div class="tabpane" data-pane="memory" hidden>
+          <div class="tip-box">
+            <span class="tip-ico">i</span>
+            ตอนแปล ระบบจะเก็บชื่อตัวละคร ชื่อวิชา ชื่อสถานที่ และคำเฉพาะอื่น ๆ ไว้ในความจำของโปรเจกต์ แล้วส่งให้ AI ใช้แปลคำเดิมให้ตรงกันทุกหน้า
+          </div>
+          <div class="mem-card">
+            <div class="mem-head"><strong>ความจำของโปรเจกต์</strong><span class="bl-tag" id="memCount">0 คำ</span></div>
+            <div id="memStats" class="mem-stats"></div>
+            <button id="clearMemoryBtn" class="btn ghost" type="button">ล้างความจำทั้งหมด</button>
+          </div>
+          <div class="bl-empty" id="memEmpty">ยังไม่มีความจำ เริ่มแปลหน้ามังงะเพื่อให้ระบบเก็บคำเฉพาะอัตโนมัติ</div>
+        </div>
+        <div class="tabpane" data-pane="glossary" hidden>
+          <div class="pane-row">
+            <button id="addTermBtn" class="btn ghost" type="button">＋ เพิ่มคำศัพท์ใหม่</button>
+          </div>
+          <form id="termForm" class="term-form" hidden>
+            <input id="termSource" type="text" maxlength="120" placeholder="คำในต้นฉบับ เช่น ฉู่จิง" autocomplete="off">
+            <input id="termTarget" type="text" maxlength="160" placeholder="คำแปลที่ต้องการ" autocomplete="off">
+            <select id="termType">
+              <option value="character">ตัวละคร</option>
+              <option value="place">สถานที่</option>
+              <option value="technique">วิชา / ท่าไม้ตาย</option>
+              <option value="item">ไอเทม</option>
+              <option value="org">องค์กร</option>
+              <option value="other">อื่น ๆ</option>
+            </select>
+            <div class="term-form-actions">
+              <button type="button" id="termCancelBtn" class="btn ghost">ยกเลิก</button>
+              <button type="submit" class="btn grad term-save">บันทึก</button>
+            </div>
+          </form>
+          <input id="termSearch" class="term-search" type="search" placeholder="ค้นหาคำศัพท์..." autocomplete="off">
+          <div id="glossaryList" class="bubble-list"></div>
+        </div>
+        <div class="tabpane style-pane" data-pane="style" hidden>
+          <div class="style-title"><span class="st-ico">T</span> ตั้งค่าจัดแต่งภาพมังงะ</div>
+
+          <div class="scard">
+            <label class="scard-label" for="stylePreset">สไตล์การแปล</label>
+            <select id="stylePreset" class="sselect">
+              <option value="auto" selected>Auto (วิเคราะห์สไตล์อัตโนมัติ)</option>
+              <option value="natural">บทสนทนาเป็นธรรมชาติ</option>
+              <option value="formal">ทางการ / ย้อนยุค</option>
+              <option value="comedy">ตลก / กวน ๆ</option>
+              <option value="action">แอ็กชัน / ดุดัน</option>
+            </select>
+            <small>ระดับภาษาและสรรพนามของคำแปล ใช้กับหน้าที่แปลหลังจากนี้</small>
+          </div>
+
+          <div class="scard srow">
+            <div>
+              <strong>ตัดขอบว่างท้ายหน้าอัจฉริยะ</strong>
+              <small>ตรวจพบและตัดช่องว่างขาวขอบล่างตอนส่งออก</small>
+            </div>
+            <label class="switch"><input id="styleAutoTrim" type="checkbox" checked><span></span></label>
+          </div>
+
+          <div class="srange">
+            <div class="srange-head"><span>ขนาดตัวอักษร:</span><output id="styleFontVal">14px</output></div>
+            <input id="styleFont" type="range" min="8" max="36" step="1" value="14">
+          </div>
+
+          <div class="sgrid">
+            <label class="scol">สีตัวอักษร:
+              <span class="color-field"><input id="styleTextColor" type="color" value="#000000"><span class="hex" id="styleTextHex">#000000</span></span>
+            </label>
+            <label class="scol">สีกล่องข้อความ:
+              <span class="color-field"><input id="styleBoxColor" type="color" value="#ffffff"><span class="hex" id="styleBoxHex">#FFFFFF</span></span>
+            </label>
+          </div>
+
+          <div class="srange">
+            <div class="srange-head"><span>ความโปร่งใสกล่อง:</span><output id="styleOpacityVal">100%</output></div>
+            <input id="styleOpacity" type="range" min="0" max="100" step="1" value="100">
+          </div>
+
+          <div class="scard srow">
+            <div>
+              <strong>ขอบตัดตัวอักษร</strong>
+              <small>เพิ่มเงาให้ตัวหนังสืออ่านง่าย</small>
+            </div>
+            <label class="switch"><input id="styleOutline" type="checkbox" checked><span></span></label>
+          </div>
+
+          <div class="scol scol-stroke">สีขอบตัวหนังสือ:
+            <span class="color-field"><input id="styleStrokeColor" type="color" value="#ffffff"><span class="hex" id="styleStrokeHex">#FFFFFF</span></span>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <div id="settingsModal" class="modal-backdrop" hidden>
+    <div class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="sm-head">
+        <h3 id="settingsTitle">ตั้งค่า AI</h3>
+        <button id="settingsCloseBtn" class="icon-btn" type="button" title="ปิด">×</button>
+      </div>
+      <p class="sm-note">คีย์ถูกเก็บไว้ในเครื่องที่ไฟล์ <code>data/settings.json</code> ไม่ได้ส่งไปที่อื่น · เซิร์ฟเวอร์: <code id="settingsBaseUrl"></code></p>
+
+      <section class="sm-section">
+        <h4>คีย์ API <span id="keyCount" class="bl-tag">0 คีย์</span></h4>
+        <div id="keyList" class="key-list"></div>
+        <label class="switch-row">
+          <input id="rotateKeys" type="checkbox">
+          <span>สลับคีย์อัตโนมัติ</span>
+        </label>
+        <small class="sm-hint">เปิด = กระจายงานไปทุกคีย์ และถ้าคีย์หนึ่งโควตาหมดจะสลับไปคีย์ถัดไปให้เอง (ปิด = ใช้คีย์ที่เลือกไว้ก่อน แล้วค่อยสลับเมื่อคีย์มีปัญหา)</small>
+        <div class="key-add">
+          <input id="keyLabelInput" type="text" maxlength="40" placeholder="ชื่อคีย์ เช่น บัญชี 1" autocomplete="off">
+          <input id="keyValueInput" type="password" maxlength="300" placeholder="วางคีย์ API (AIza...)" autocomplete="off">
+          <button id="addKeyBtn" class="btn grad sm-save" type="button">เพิ่มคีย์</button>
+        </div>
+      </section>
+
+      <section class="sm-section">
+        <h4>โมเดล <span id="modelSource" class="bl-tag" hidden></span></h4>
+        <select id="modelSelect" class="sm-input"></select>
+        <input id="modelInput" class="sm-input" type="text" maxlength="100" placeholder="พิมพ์ชื่อโมเดลเอง เช่น gemini-3.8-flash" autocomplete="off" hidden>
+        <small class="sm-hint">เลือกจากรายการ หรือเลือก "กำหนดเอง" เพื่อพิมพ์ชื่อโมเดลเอง · ค่าเริ่มต้นในไฟล์ .env: <span id="envModelLabel"></span></small>
+      </section>
+
+      <div class="sm-actions">
+        <button id="settingsDoneBtn" class="btn grad sm-save" type="button">เสร็จสิ้น</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="projectModal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="projectModalTitle">
+      <h3 id="projectModalTitle">สร้างโปรเจกต์มังงะใหม่</h3>
+      <label class="modal-field" for="projectNameInput">ชื่อเรื่อง
+        <input id="projectNameInput" type="text" maxlength="80" placeholder="เช่น ช้าใช้ชีวิตสุดฟินในตำหนักเยี่ยม" autocomplete="off">
+      </label>
+      <div class="modal-actions">
+        <button id="projectCancelBtn" class="btn" type="button">ยกเลิก</button>
+        <button id="projectCreateBtn" class="btn grad" type="button">สร้างโปรเจกต์</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="/vendor/jszip.min.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

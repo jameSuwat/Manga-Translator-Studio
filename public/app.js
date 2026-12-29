@@ -1,0 +1,5024 @@
+const FONT_STACK = '"Noto Sans Thai", "Leelawadee UI", "Sarabun", "Segoe UI", Tahoma, sans-serif';
+const FONT_STACKS = {
+  sans: FONT_STACK,
+  serif: '"Noto Serif Thai", "Angsana New", "Browallia New", Georgia, serif',
+  hand: '"Mali", "Itim", "Leelawadee UI", cursive',
+  display: '"Kanit", "Leelawadee UI", "Segoe UI", sans-serif',
+};
+const LINE_H = 1.3;
+// Extra room (in em) above the first line for Thai top vowels and tone marks
+// (ิ ี ึ ื ั ่ ้ ๊ ๋ ำ), which rise above the normal line box.
+const TOP_MARK = 0.3;
+const NORM = 1000;
+const LANG_TAG = { th: 'th', en: 'en', ja: 'ja', zh: 'zh', ko: 'ko' };
+const TERM_TYPES = {
+  character: 'ตัวละคร',
+  place: 'สถานที่',
+  technique: 'วิชา / ท่าไม้ตาย',
+  item: 'ไอเทม',
+  org: 'องค์กร',
+  other: 'อื่น ๆ',
+};
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const uid = () => Math.random().toString(36).slice(2, 10);
+const pad2 = (n) => String(n).padStart(2, '0');
+
+const state = {
+  view: 'home',
+  projects: [],
+  currentProjectId: null,
+  currentChapterId: null,
+  pages: [],
+  currentId: null,
+  lang: 'th',
+  config: null,
+  settings: null,
+  models: null,
+  modelSource: 'static',
+  translatingAll: false,
+  showOriginal: false,
+  zoom: 1,
+  activeTab: 'boxes',
+  selectedId: null,
+  pickColor: false,
+  cleanMode: false,
+  pickTextMode: false,
+  style: {
+    preset: 'auto',
+    autoTrim: true,
+    fontSize: 14,
+    textColor: '#000000',
+    boxColor: '#ffffff',
+    opacity: 100,
+    outline: true,
+    strokeColor: '#ffffff',
+    colorTouched: false,
+    boxTouched: false,
+  },
+};
+
+const els = {
+  homeView: $('#homeView'),
+  chaptersView: $('#chaptersView'),
+  shell: $('#shell'),
+  chBackBtn: $('#chBackBtn'),
+  chaptersProjectName: $('#chaptersProjectName'),
+  chaptersCountLabel: $('#chaptersCountLabel'),
+  chapterNameInput: $('#chapterNameInput'),
+  createChapterBtn: $('#createChapterBtn'),
+  chapterGrid: $('#chapterGrid'),
+  chapterEmpty: $('#chapterEmpty'),
+  projectCount: $('#projectCount'),
+  projectGrid: $('#projectGrid'),
+  projectEmpty: $('#projectEmpty'),
+  newProjectBtn: $('#newProjectBtn'),
+  projectModal: $('#projectModal'),
+  projectNameInput: $('#projectNameInput'),
+  projectCreateBtn: $('#projectCreateBtn'),
+  projectCancelBtn: $('#projectCancelBtn'),
+  settingsBtn: $('#settingsBtn'),
+  bannerSettingsBtn: $('#bannerSettingsBtn'),
+  settingsModal: $('#settingsModal'),
+  settingsCloseBtn: $('#settingsCloseBtn'),
+  settingsDoneBtn: $('#settingsDoneBtn'),
+  keyList: $('#keyList'),
+  keyCount: $('#keyCount'),
+  rotateKeys: $('#rotateKeys'),
+  keyLabelInput: $('#keyLabelInput'),
+  keyValueInput: $('#keyValueInput'),
+  addKeyBtn: $('#addKeyBtn'),
+  modelSelect: $('#modelSelect'),
+  modelInput: $('#modelInput'),
+  modelSource: $('#modelSource'),
+  envModelLabel: $('#envModelLabel'),
+  settingsBaseUrl: $('#settingsBaseUrl'),
+  setupBanner: $('#setupBanner'),
+  bannerModel: $('#bannerModel'),
+  langSelect: $('#langSelect'),
+  dropzone: $('#dropzone'),
+  fileInput: $('#fileInput'),
+  pageCount: $('#pageCount'),
+  deletePageBtn: $('#deletePageBtn'),
+  mergeNextBtn: $('#mergeNextBtn'),
+  translateAllBtn: $('#translateAllBtn'),
+  translateAllLabel: $('#translateAllLabel'),
+  downloadAllBtn: $('#downloadAllBtn'),
+  emptyState: $('#emptyState'),
+  editor: $('#editor'),
+  chapterTitle: $('#chapterTitle'),
+  boxTabCount: $('#boxTabCount'),
+  retranslateBtn: $('#retranslateBtn'),
+  retranslateLabel: $('#retranslateLabel'),
+  addBoxBtn: $('#addBoxBtn'),
+  cleanToolBtn: $('#cleanToolBtn'),
+  cleanBubbleBtn: $('#cleanBubbleBtn'),
+  pickTextBtn: $('#pickTextBtn'),
+  downloadPageBtn: $('#downloadPageBtn'),
+  exportPngBtn: $('#exportPngBtn'),
+  exportLongBtn: $('#exportLongBtn'),
+  exportMenu: $('#exportMenu'),
+  bubbleList: $('#bubbleList'),
+  bubbleTools: $('#bubbleTools'),
+  btTitle: $('#btTitle'),
+  bubbleShape: $('#bubbleShape'),
+  bubbleFont: $('#bubbleFont'),
+  rotRange: $('#rotRange'),
+  rotVal: $('#rotVal'),
+  skewXRange: $('#skewXRange'),
+  skewXVal: $('#skewXVal'),
+  skewYRange: $('#skewYRange'),
+  skewYVal: $('#skewYVal'),
+  angleRange: $('#angleRange'),
+  angleVal: $('#angleVal'),
+  sizeRange: $('#sizeRange'),
+  sizeVal: $('#sizeVal'),
+  offXRange: $('#offXRange'),
+  offXVal: $('#offXVal'),
+  offYRange: $('#offYRange'),
+  offYVal: $('#offYVal'),
+  pickColorBtn: $('#pickColorBtn'),
+  bubbleImgBtn: $('#bubbleImgBtn'),
+  bubbleImgClearBtn: $('#bubbleImgClearBtn'),
+  bubbleResetBtn: $('#bubbleResetBtn'),
+  bubbleRecleanBtn: $('#bubbleRecleanBtn'),
+  selColor: $('#selColor'),
+  selSize: $('#selSize'),
+  selFont: $('#selFont'),
+  selBold: $('#selBold'),
+  selItalic: $('#selItalic'),
+  selReset: $('#selReset'),
+  bubbleImgInput: $('#bubbleImgInput'),
+  stylePreset: $('#stylePreset'),
+  styleAutoTrim: $('#styleAutoTrim'),
+  styleFont: $('#styleFont'),
+  styleFontVal: $('#styleFontVal'),
+  styleTextColor: $('#styleTextColor'),
+  styleTextHex: $('#styleTextHex'),
+  styleBoxColor: $('#styleBoxColor'),
+  styleBoxHex: $('#styleBoxHex'),
+  styleOpacity: $('#styleOpacity'),
+  styleOpacityVal: $('#styleOpacityVal'),
+  styleOutline: $('#styleOutline'),
+  styleStrokeColor: $('#styleStrokeColor'),
+  styleStrokeHex: $('#styleStrokeHex'),
+  memCount: $('#memCount'),
+  memStats: $('#memStats'),
+  memEmpty: $('#memEmpty'),
+  clearMemoryBtn: $('#clearMemoryBtn'),
+  addTermBtn: $('#addTermBtn'),
+  termForm: $('#termForm'),
+  termSource: $('#termSource'),
+  termTarget: $('#termTarget'),
+  termType: $('#termType'),
+  termCancelBtn: $('#termCancelBtn'),
+  termSearch: $('#termSearch'),
+  glossaryList: $('#glossaryList'),
+  showOriginal: $('#showOriginal'),
+  zoomOut: $('#zoomOut'),
+  zoomIn: $('#zoomIn'),
+  zoomFit: $('#zoomFit'),
+  zoomLabel: $('#zoomLabel'),
+  backBtn: $('#backBtn'),
+  canvasScroll: $('#canvasScroll'),
+  stage: $('#stage'),
+  canvas: null,
+  overlay: null,
+  toast: $('#toast'),
+  tabs: [...document.querySelectorAll('.tab')],
+  panes: [...document.querySelectorAll('.tabpane')],
+};
+
+/* =========================================================
+   Small utilities
+   ========================================================= */
+
+let toastTimer = null;
+function toast(message, isError = false) {
+  els.toast.textContent = message;
+  els.toast.className = 'toast' + (isError ? ' error' : '');
+  els.toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { els.toast.hidden = true; }, isError ? 6000 : 3200);
+}
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('อ่านไฟล์ไม่สำเร็จ'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('โหลดรูปไม่สำเร็จ'));
+    img.src = src;
+  });
+}
+
+function safeName(name) {
+  return (String(name || 'page').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'page').slice(0, 60);
+}
+
+function hexToRgb(hex) {
+  let h = hex.replace('#', '');
+  if (h.length === 3) h = h.split('').map((c) => c + c).join('');
+  const n = parseInt(h, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function rgbToHex(r, g, b) {
+  return '#' + [r, g, b].map((v) => Math.round(clamp(v, 0, 255)).toString(16).padStart(2, '0')).join('');
+}
+
+function luminance(hex) {
+  const [r, g, b] = hexToRgb(hex);
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+}
+
+/* =========================================================
+   Text measuring / wrapping / fitting (shared by DOM overlay and canvas export)
+   ========================================================= */
+
+const measureCanvas = document.createElement('canvas');
+const mctx = measureCanvas.getContext('2d');
+const segCache = new Map();
+
+function tokenize(text, lang) {
+  try {
+    const tag = LANG_TAG[lang] || lang || 'th';
+    let seg = segCache.get(tag);
+    if (!seg) {
+      seg = new Intl.Segmenter(tag, { granularity: 'word' });
+      segCache.set(tag, seg);
+    }
+    return [...seg.segment(text)].map((s) => s.segment);
+  } catch {
+    return Array.from(text);
+  }
+}
+
+function breakLongLine(ctx, line, maxW) {
+  if (ctx.measureText(line).width <= maxW) return [line];
+  const out = [];
+  let cur = '';
+  for (const ch of Array.from(line)) {
+    const test = cur + ch;
+    if (cur && ctx.measureText(test).width > maxW) {
+      out.push(cur);
+      cur = ch.trimStart();
+    } else {
+      cur = test;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function wrapText(ctx, text, maxW, lang) {
+  const out = [];
+  for (const para of String(text).split(/\n+/)) {
+    const tokens = tokenize(para, lang);
+    let line = '';
+    for (const tok of tokens) {
+      if (!line && !tok.trim()) continue;
+      const test = line + tok;
+      if (line.trim() && ctx.measureText(test.trimEnd()).width > maxW) {
+        out.push(...breakLongLine(ctx, line.trim(), maxW));
+        line = tok.trimStart();
+      } else {
+        line = test;
+      }
+    }
+    out.push(...breakLongLine(ctx, line.trim(), maxW));
+  }
+  return out.length ? out : [''];
+}
+
+function fontStackFor(region) {
+  return FONT_STACKS[region?.fontPick || region?.font] || FONT_STACK;
+}
+
+// Outline / glow colours: the AI can read them from the original lettering;
+// otherwise fall back to the global style setting.
+function strokeColorFor(r) {
+  return r.outlineColor || state.style.strokeColor;
+}
+function glowColorFor(r) {
+  return r.glowColor || r.outlineColor || state.style.strokeColor;
+}
+
+// Gradient lettering: color -> color2 along gradientAngle (canvas degrees:
+// 0 = left to right, 90 = top to bottom).
+function color2For(r) {
+  return parseHex(r?.color2);
+}
+function gradientAngleOf(r) {
+  const a = Number(r?.gradientAngle);
+  return Number.isFinite(a) ? a : 90;
+}
+function hexToRgba(hex, alpha) {
+  const [r, g, b] = hexToRgb(hex || '#000000');
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+// Fill for the translated text: a solid colour, or a gradient across the block.
+function textFill(ctx, r, cx, cy, w, h) {
+  const c2 = color2For(r);
+  if (!c2) return r.color;
+  const a = degRad(gradientAngleOf(r));
+  const dx = Math.cos(a);
+  const dy = Math.sin(a);
+  const len = Math.abs((w / 2) * dx) + Math.abs((h / 2) * dy);
+  if (len < 0.5) return r.color;
+  const g = ctx.createLinearGradient(cx - dx * len, cy - dy * len, cx + dx * len, cy + dy * len);
+  g.addColorStop(0, r.color);
+  g.addColorStop(1, c2);
+  return g;
+}
+
+// Per-bubble text layout read by the AI from the original lettering:
+// tilt angle (degrees), relative size, and where the text sits in its box
+// (offset on the 0-1000 grid relative to the box, [500, 500] = centre).
+function regionTextAngle(r) {
+  return clamp(Number(r?.angle) || 0, -90, 90);
+}
+function regionTextOffsetFrac(r) {
+  const off = Array.isArray(r?.offset) ? r.offset : [500, 500];
+  return {
+    fx: clamp((Number(off[0]) - 500) / 1000, -0.35, 0.35),
+    fy: clamp((Number(off[1]) - 500) / 1000, -0.35, 0.35),
+  };
+}
+function regionTextOffset(r) {
+  const { fx, fy } = regionTextOffsetFrac(r);
+  const b = r?.box || { w: 0, h: 0 };
+  return { dx: fx * b.w, dy: fy * b.h };
+}
+
+function fontString(size, region) {
+  const style = region?.italic ? 'italic ' : '';
+  const weight = region?.bold === false ? '500' : '700';
+  return `${style}${weight} ${size}px ${fontStackFor(region)}`;
+}
+
+// One bubble can hold several blocks of text with different styles (a big
+// heading line, smaller body lines, a coloured name...). Each part is one
+// paragraph block with its own colour, gradient, size, weight, font and glow.
+function partStyleFor(r, p) {
+  const o = p && typeof p === 'object' ? p : {};
+  const color = parseHex(o.color) || r.color;
+  let color2 = o.color2 !== undefined && o.color2 !== null ? parseHex(o.color2) : null;
+  // A part that keeps the bubble ink colour also keeps the bubble gradient.
+  if (!color2 && color === r.color && parseHex(r.color2)) color2 = parseHex(r.color2);
+  return {
+    color,
+    color2,
+    gradientAngle: Number.isFinite(+o.gradientAngle) ? clamp(Math.round(+o.gradientAngle), 0, 359) : gradientAngleOf(r),
+    bold: typeof o.bold === 'boolean' ? o.bold : r.bold !== false,
+    italic: typeof o.italic === 'boolean' ? o.italic : Boolean(r.italic),
+    fontPick: r.fontPick || (FONT_STACKS[o.font] ? o.font : ''),
+    partFont: FONT_STACKS[o.font] ? o.font : '',
+    ownFont: r.fontPick || '',
+    font: r.font,
+    outlineColor: parseHex(o.outline) || r.outlineColor,
+    glowColor: parseHex(o.glowColor) || r.glowColor,
+    glow: typeof o.glow === 'boolean' ? o.glow : Boolean(r.glow),
+  };
+}
+
+function normalizeParts(list, base) {
+  if (!Array.isArray(list)) return null;
+  const parts = [];
+  for (const p of list.slice(0, 12)) {
+    const text = String(p?.text ?? '').replace(/\r/g, '').trim();
+    if (!text) continue;
+    parts.push({
+      text,
+      color: parseHex(p.color) || base.color,
+      color2: parseHex(p.color2),
+      gradientAngle: Number.isFinite(+p.gradientAngle) ? clamp(Math.round(+p.gradientAngle), 0, 359) : base.gradientAngle,
+      size: clamp(Number(p.size) || 1, 0.4, 2),
+      bold: typeof p.bold === 'boolean' ? p.bold : null,
+      italic: typeof p.italic === 'boolean' ? p.italic : null,
+      font: FONT_STACKS[p.font] ? p.font : null,
+      glow: typeof p.glow === 'boolean' ? p.glow : null,
+      outlineColor: parseHex(p.outline),
+      glowColor: parseHex(p.glowColor),
+    });
+  }
+  return parts.length >= 2 ? parts : null;
+}
+
+// Style of one inline run. A run with no override key inherits the part style.
+function runStyleFor(r, baseSt, partSize, run) {
+  const o = run || {};
+  const color = o.color !== undefined ? (parseHex(o.color) || baseSt.color) : baseSt.color;
+  let color2;
+  if (o.color2 !== undefined) color2 = parseHex(o.color2);
+  else if (o.color !== undefined) color2 = null;
+  else color2 = baseSt.color2;
+  const runFont = FONT_STACKS[o.font] ? o.font : '';
+  const st = {
+    ...baseSt,
+    color,
+    color2,
+    gradientAngle: Number.isFinite(+o.gradientAngle) ? clamp(Math.round(+o.gradientAngle), 0, 359) : baseSt.gradientAngle,
+    bold: typeof o.bold === 'boolean' ? o.bold : baseSt.bold,
+    italic: typeof o.italic === 'boolean' ? o.italic : baseSt.italic,
+    fontPick: baseSt.ownFont || runFont || baseSt.partFont,
+    partFont: runFont || baseSt.partFont,
+    outlineColor: o.outlineColor !== undefined ? parseHex(o.outlineColor) : baseSt.outlineColor,
+    glowColor: o.glowColor !== undefined ? parseHex(o.glowColor) : baseSt.glowColor,
+    glow: typeof o.glow === 'boolean' ? o.glow : baseSt.glow,
+  };
+  const size = Number.isFinite(+o.size) && +o.size > 0 ? clamp(+o.size, 0.3, 2.5) : partSize;
+  return { st, size };
+}
+
+// Inline runs of one part: letters with their own colour/size/font, or the
+// whole part as a single run in the part style.
+function partRuns(r, p, baseSt) {
+  const partSize = clamp(Number(p.size) || 1, 0.4, 2);
+  const text = String(p.text ?? '').trim();
+  const raw = Array.isArray(p.runs) ? p.runs.filter((x) => x && typeof x.text === 'string') : null;
+  if (raw && raw.length && raw.map((x) => x.text).join('') === text) {
+    return raw.map((x) => {
+      const { st, size } = runStyleFor(r, baseSt, partSize, x);
+      return { text: x.text, size, style: st };
+    });
+  }
+  return [{ text, size: partSize, style: baseSt }];
+}
+
+// Text block list to lay out for one region: its styled parts, or the whole
+// translation as one block with the bubble style.
+function regionParts(r) {
+  if (Array.isArray(r.parts) && r.parts.length) {
+    const out = [];
+    for (const p of r.parts) {
+      const t = String(p?.text ?? '').trim();
+      if (!t) continue;
+      const style = partStyleFor(r, p);
+      out.push({ text: t, size: clamp(Number(p.size) || 1, 0.4, 2), style, runs: partRuns(r, p, style) });
+    }
+    if (out.length) return out;
+  }
+  const style = partStyleFor(r, null);
+  const text = String(r.translation || '').trim();
+  return [{ text, size: 1, style, runs: [{ text, size: 1, style }] }];
+}
+
+// Greedy word wrap over styled runs. Returns lines of the shape
+// { items: [{ text, fs, style, width }], width, h, fs }.
+function wrapRunsAsLines(ctx, runs, base, maxW, lang) {
+  const lines = [];
+  let cur = { items: [], width: 0, fs: 0 };
+  const endLine = () => {
+    if (cur.items.length) {
+      cur.h = Math.max(1, cur.fs) * LINE_H;
+      lines.push(cur);
+    }
+    cur = { items: [], width: 0, fs: 0 };
+  };
+  const addAtom = (text, fs, st, w) => {
+    if (!text) return;
+    const last = cur.items[cur.items.length - 1];
+    if (last && last.style === st && last.fs === fs) {
+      last.text += text;
+      last.width += w;
+    } else {
+      cur.items.push({ text, fs, style: st, width: w });
+    }
+    cur.width += w;
+    if (fs > cur.fs) cur.fs = fs;
+  };
+  for (const run of runs) {
+    const fs = Math.max(1, base * (run.size || 1));
+    const st = run.style;
+    ctx.font = fontString(fs, st);
+    String(run.text || '').split('\n').forEach((para, pi) => {
+      if (pi > 0) endLine();
+      for (const tokRaw of tokenize(para, lang)) {
+        if (!cur.items.length && !tokRaw.trim()) continue;
+        let tok = cur.items.length ? tokRaw : tokRaw.trimStart();
+        if (!tok) continue;
+        let w = ctx.measureText(tok).width;
+        if (cur.items.length && cur.width + w > maxW) {
+          endLine();
+          tok = tokRaw.trimStart();
+          if (!tok) continue;
+          w = ctx.measureText(tok).width;
+        }
+        if (w > maxW) {
+          // One long token wider than the line: split it letter by letter.
+          let chunk = '';
+          for (const ch of Array.from(tok)) {
+            const test = chunk + ch;
+            if (chunk && ctx.measureText(test).width > maxW) {
+              addAtom(chunk, fs, st, ctx.measureText(chunk).width);
+              endLine();
+              chunk = ch;
+            } else {
+              chunk = test;
+            }
+          }
+          if (chunk) addAtom(chunk, fs, st, ctx.measureText(chunk).width);
+        } else {
+          addAtom(tok, fs, st, w);
+        }
+      }
+    });
+  }
+  endLine();
+  if (!lines.length) {
+    const fs = Math.max(1, base * ((runs[0] && runs[0].size) || 1));
+    lines.push({ items: [], width: 0, h: fs * LINE_H, fs });
+  }
+  return lines;
+}
+
+// Measure every block at base font size `base`: wrapped lines, per-block font
+// size and the total height of the text block.
+function measureParts(ctx, parts, base, maxW, lang) {
+  let totalH = 0;
+  let widest = 0;
+  const out = [];
+  parts.forEach((p, i) => {
+    const runs = Array.isArray(p.runs) && p.runs.length ? p.runs : [{ text: p.text, size: p.size, style: p.style }];
+    const lines = wrapRunsAsLines(ctx, runs, base, maxW, lang);
+    const firstFs = (lines[0] && lines[0].items[0] && lines[0].items[0].fs) || Math.max(1, base * (runs[0].size || p.size || 1));
+    const top = i === 0 ? firstFs * TOP_MARK : 0;
+    const blockH = lines.reduce((s, l) => s + l.h, 0);
+    const blockW = Math.max(0, ...lines.map((l) => l.width));
+    widest = Math.max(widest, blockW);
+    totalH += top + blockH;
+    out.push({
+      ...p,
+      runs: runs.map((run) => ({ ...run, fontSize: Math.max(1, base * (run.size || 1)) })),
+      lines,
+      lineH: Math.max(1, base * (p.size || 1)) * LINE_H,
+      fontSize: firstFs,
+      top,
+      widest: blockW,
+      blockH,
+    });
+  });
+  return { parts: out, totalH, widest, base };
+}
+
+function fitText(ctx, parts, maxW, maxH, lang, region, opts = {}) {
+  const content = parts.map((p) => p.text).join('').trim();
+  const minSize = opts.minSize || 4;
+  if (!content) {
+    return measureParts(ctx, parts, Math.max(8, Math.min(maxH, 40)), maxW, lang);
+  }
+  // Allow the search to go a little below minSize so a long translation can
+  // always fit instead of overflowing the bubble.
+  let lo = Math.max(3, minSize - 1);
+  let hi = Math.max(minSize, Math.min(maxH * 1.15, maxW * 1.8));
+  let best = null;
+  for (let i = 0; i < 16; i++) {
+    const mid = (lo + hi) / 2;
+    const m = measureParts(ctx, parts, mid, maxW, lang);
+    // Tilted text (slanted SFX / captions) must fit with its rotated bounding box.
+    const ang = Math.abs(degRad(regionTextAngle(region)));
+    const bbW = m.widest * Math.cos(ang) + m.totalH * Math.sin(ang);
+    const bbH = m.widest * Math.sin(ang) + m.totalH * Math.cos(ang);
+    // Keep a small width margin (2%), so the browser's own line wrapping inside
+    // the editable box never adds a line that the canvas fitting did not count.
+    if (m.totalH <= maxH && bbH <= maxH && bbW <= maxW * 0.98) {
+      best = m;
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return best || measureParts(ctx, parts, lo, maxW, lang);
+}
+
+/* =========================================================
+   Page helpers
+   ========================================================= */
+
+function currentPage() {
+  return state.pages.find((p) => p.id === state.currentId) || null;
+}
+
+function currentProject() {
+  return state.projects.find((p) => p.id === state.currentProjectId) || null;
+}
+
+function currentChapter() {
+  const project = currentProject();
+  if (!project) return null;
+  return (project.chapters || []).find((c) => c.id === state.currentChapterId) || null;
+}
+
+function statusText(page) {
+  if (page.status === 'translating') return page.progress || 'กำลังแปล...';
+  if (page.status === 'done') return `แปลแล้ว ${page.regions.length} กล่อง`;
+  if (page.status === 'error') return `ผิดพลาด: ${page.error || ''}`;
+  return 'รอแปล';
+}
+
+function getSrcCanvas(page) {
+  if (!page._src) {
+    const c = document.createElement('canvas');
+    c.width = page.width;
+    c.height = page.height;
+    c.getContext('2d').drawImage(page.img, 0, 0);
+    page._src = c;
+  }
+  return page._src;
+}
+
+function autoBg(page, box, shape = null) {
+  const ctx = getSrcCanvas(page).getContext('2d', { willReadFrequently: true });
+  const pts = [];
+  if (shape && shape.length >= 3) {
+    // Sample a ring just inside the bubble outline. That band holds the bubble
+    // colour, not the letters, so the fill matches the artwork.
+    let cx = 0;
+    let cy = 0;
+    for (const [x, y] of shape) { cx += x; cy += y; }
+    cx /= shape.length;
+    cy /= shape.length;
+    const k = 0.86;
+    shape.forEach(([x, y], i) => {
+      const [nx, ny] = shape[(i + 1) % shape.length];
+      for (let s = 0; s < 5; s++) {
+        const t = s / 5;
+        const ex = x + (nx - x) * t;
+        const ey = y + (ny - y) * t;
+        pts.push([cx + (ex - cx) * k, cy + (ey - cy) * k]);
+      }
+    });
+    pts.push([cx, cy]);
+  } else {
+    const x0 = box.x + box.w * 0.08;
+    const x1 = box.x + box.w * 0.92;
+    const y0 = box.y + box.h * 0.08;
+    const y1 = box.y + box.h * 0.92;
+    for (let i = 0; i <= 6; i++) {
+      const t = i / 6;
+      pts.push([x0 + (x1 - x0) * t, y0], [x0 + (x1 - x0) * t, y1], [x0, y0 + (y1 - y0) * t], [x1, y0 + (y1 - y0) * t]);
+    }
+    pts.push([box.x + box.w / 2, box.y + box.h / 2]);
+  }
+  const buckets = new Map();
+  let total = 0;
+  for (const [fx, fy] of pts) {
+    const x = clamp(Math.round(fx), 0, page.width - 1);
+    const y = clamp(Math.round(fy), 0, page.height - 1);
+    const d = ctx.getImageData(x, y, 1, 1).data;
+    const key = ((d[0] >> 4) << 8) | ((d[1] >> 4) << 4) | (d[2] >> 4);
+    const e = buckets.get(key) || { n: 0, r: 0, g: 0, b: 0 };
+    e.n++; e.r += d[0]; e.g += d[1]; e.b += d[2];
+    buckets.set(key, e);
+    total++;
+  }
+  let best = null;
+  for (const e of buckets.values()) if (!best || e.n > best.n) best = e;
+  if (!best) return { hex: '#ffffff', uniform: true };
+  // If most samples share one colour the area is a solid bubble fill. Otherwise
+  // the text sits on artwork and the area must be inpainted, not painted over.
+  if (best.n / total >= 0.8) {
+    return { hex: rgbToHex(best.r / best.n, best.g / best.n, best.b / best.n), uniform: true };
+  }
+  let light = best;
+  let bestLight = -1;
+  for (const e of buckets.values()) {
+    if (e.n < 2) continue;
+    const lum = (0.2126 * e.r + 0.7152 * e.g + 0.0722 * e.b) / e.n;
+    if (lum > bestLight) { bestLight = lum; light = e; }
+  }
+  return { hex: rgbToHex(light.r / light.n, light.g / light.n, light.b / light.n), uniform: false };
+}
+
+function pointInPoly(px, py, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i];
+    const [xj, yj] = poly[j];
+    if (((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / (yj - yi) + xi)) inside = !inside;
+  }
+  return inside;
+}
+
+/* ---------- text must stay inside the original bubble ---------- */
+
+// Bubble outline as fractions of the box, so the outline follows the bubble
+// when the box is moved or resized (text size, text area and clean all stay
+// the same shape).
+function shapeFractions(shape, box) {
+  if (!Array.isArray(shape) || shape.length < 3 || !box || box.w < 1 || box.h < 1) return null;
+  return shape.map(([x, y]) => [(x - box.x) / box.w, (y - box.y) / box.h]);
+}
+function polyArea(poly) {
+  let a = 0;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    a += poly[j][0] * poly[i][1] - poly[i][0] * poly[j][1];
+  }
+  return Math.abs(a) / 2;
+}
+
+// The detected bubble outline mapped into the current box, or null when the
+// region has no outline (then the box rectangle is used).
+function bubblePoly(r) {
+  const b = r.box;
+  const shapeStyle = r.shapeStyle || 'auto';
+  if (shapeStyle !== 'auto') return boxShapePoly(b, shapeStyle);
+  if (Array.isArray(r.shapeFrac) && r.shapeFrac.length >= 3) {
+    return r.shapeFrac.map(([fx, fy]) => [b.x + fx * b.w, b.y + fy * b.h]);
+  }
+  if (Array.isArray(r.shape) && r.shape.length >= 3 && !r.moved) return r.shape;
+  return null;
+}
+
+function regionShape(r) {
+  const poly = bubblePoly(r);
+  const b = r.box;
+  return poly || [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x, b.y + b.h]];
+}
+
+function polyCenter(poly) {
+  let x = 0, y = 0;
+  for (const [px, py] of poly) { x += px; y += py; }
+  return [x / poly.length, y / poly.length];
+}
+
+function distToPolyEdge(px, py, poly) {
+  let best = Infinity;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [x1, y1] = poly[j];
+    const [x2, y2] = poly[i];
+    const dx = x2 - x1, dy = y2 - y1;
+    const len2 = dx * dx + dy * dy || 1;
+    const t = clamp(((px - x1) * dx + (py - y1) * dy) / len2, 0, 1);
+    const d = Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+// Largest rectangle centred in the box that sits fully inside the bubble outline,
+// with at least padFrac*min(w,h) px of clearance from the edge. Text is fitted
+// into this rectangle, so it never leaves the bubble.
+function textAreaFor(r, padFrac = 0) {
+  const b = r.box;
+  const poly = regionShape(r);
+  // A broken or tiny outline would shrink the text too much: fit inside the box.
+  if (polyArea(poly) < 0.3 * b.w * b.h) {
+    const w = b.w * 0.82;
+    const h = b.h * 0.82;
+    return { x: b.x + (b.w - w) / 2, y: b.y + (b.h - h) / 2, w, h };
+  }
+  const [cx, cy] = polyCenter(poly);
+  const pad = Math.max(2, Math.min(b.w, b.h) * padFrac);
+  const fits = (k) => {
+    const hw = (b.w * k) / 2;
+    const hh = (b.h * k) / 2;
+    const pts = [
+      [cx - hw, cy - hh], [cx + hw, cy - hh], [cx + hw, cy + hh], [cx - hw, cy + hh],
+    ];
+    for (let i = 0; i < 4; i++) {
+      const t = (i + 0.5) / 4;
+      pts.push([cx - hw + 2 * hw * t, cy - hh], [cx - hw + 2 * hw * t, cy + hh]);
+      pts.push([cx - hw, cy - hh + 2 * hh * t], [cx + hw, cy - hh + 2 * hh * t]);
+    }
+    return pts.every(([x, y]) => pointInPoly(x, y, poly) && distToPolyEdge(x, y, poly) >= pad);
+  };
+  let lo = 0.12;
+  let hi = 1;
+  if (fits(1)) lo = 1;
+  else if (!fits(lo)) hi = lo;
+  else {
+    for (let i = 0; i < 14; i++) {
+      const mid = (lo + hi) / 2;
+      if (fits(mid)) lo = mid; else hi = mid;
+    }
+  }
+  const w = b.w * lo;
+  const h = b.h * lo;
+  return { x: cx - w / 2, y: cy - h / 2, w, h };
+}
+
+function traceShapePath(ctx, r, grow = 1.02) {
+  const poly = regionShape(r);
+  const [cx, cy] = polyCenter(poly);
+  ctx.beginPath();
+  poly.forEach(([x, y], i) => {
+    const gx = cx + (x - cx) * grow;
+    const gy = cy + (y - cy) * grow;
+    if (i === 0) ctx.moveTo(gx, gy); else ctx.lineTo(gx, gy);
+  });
+  ctx.closePath();
+}
+
+// The fitted text block uses the whole inner bubble area (as before): size
+// 100% fills the bubble as much as the text allows.
+const FIT_FILL = 1;
+
+// Final text layout for one region: size and lines fitted inside the bubble.
+// The style font-size slider can enlarge text, but never past the bubble edge.
+function layoutText(ctx, text, r, lang) {
+  const soft = textAreaFor(r, 0.02);
+  const hard = textAreaFor(r, 0.01);
+  const parts = regionParts(r);
+  let fitW = Math.max(6, soft.w * FIT_FILL);
+  let fitH = Math.max(6, soft.h * FIT_FILL);
+  const base = fitText(ctx, parts, fitW, fitH, lang, r, { minSize: 4 });
+  const size = clamp(Number(r.size) || 1, 1, 2);
+  // Per-bubble text size (style pane slider); falls back to the global size.
+  const localScale = Number(r.fontSize) ? clamp(Number(r.fontSize), 8, 36) / 14 : fontScale();
+  const scaled = base.base * size * localScale;
+  let m = base;
+  let area = soft;
+  if (scaled > base.base * 1.001) {
+    const capW = Math.max(6, hard.w);
+    const capH = Math.max(6, hard.h);
+    const cap = fitText(ctx, parts, capW, capH, lang, r, { minSize: 4 });
+    const target = Math.min(scaled, cap.base);
+    if (target > base.base * 1.001) {
+      m = measureParts(ctx, parts, target, capW, lang);
+      area = hard;
+      fitW = capW;
+      fitH = capH;
+    }
+  } else if (scaled < base.base * 0.999) {
+    m = measureParts(ctx, parts, Math.max(3, scaled), fitW, lang);
+  }
+  const lines = m.parts.flatMap((p) => p.lines);
+  return {
+    fontSize: m.parts[0] ? m.parts[0].fontSize : m.base,
+    base: m.base,
+    fitW,
+    fitH,
+    lines,
+    area,
+    totalH: m.totalH,
+    topPad: m.parts[0] ? m.parts[0].top : 0,
+    parts: m.parts,
+  };
+}
+
+// Content-aware clean for text sitting directly on artwork: fill the text area
+// by diffusing the colours that surround it inward, so the artwork blends softly
+// instead of getting a flat colour patch.
+function rotPoint(x, y, cx, cy, deg) {
+  const a = degRad(deg);
+  if (!a) return [x, y];
+  const cos = Math.cos(a);
+  const sin = Math.sin(a);
+  const dx = x - cx;
+  const dy = y - cy;
+  return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
+}
+
+function boxCenter(b) {
+  return [b.x + b.w / 2, b.y + b.h / 2];
+}
+
+// Inward "peel" fill: masked pixels are filled layer by layer from the known
+// pixels around them, then smoothed inside, so the colours of the artwork
+// continue naturally into the erased area (no flat smear).
+function peelFill(R, G, B, mask, w, h, rounds = 4) {
+  const n = w * h;
+  const known = new Uint8Array(n);
+  let remaining = 0;
+  for (let i = 0; i < n; i++) {
+    if (mask[i]) remaining++;
+    else known[i] = 1;
+  }
+  if (!remaining) return;
+  const maxPasses = w + h;
+  for (let pass = 0; pass < maxPasses && remaining > 0; pass++) {
+    const fills = [];
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = row + x;
+        if (known[i]) continue;
+        let sr = 0;
+        let sg = 0;
+        let sb = 0;
+        let cnt = 0;
+        const add = (xx, yy, weight) => {
+          const j = yy * w + xx;
+          if (!known[j]) return;
+          sr += R[j] * weight;
+          sg += G[j] * weight;
+          sb += B[j] * weight;
+          cnt += weight;
+        };
+        if (x > 0) add(x - 1, y, 2);
+        if (x < w - 1) add(x + 1, y, 2);
+        if (y > 0) add(x, y - 1, 2);
+        if (y < h - 1) add(x, y + 1, 2);
+        if (x > 0 && y > 0) add(x - 1, y - 1, 1);
+        if (x < w - 1 && y > 0) add(x + 1, y - 1, 1);
+        if (x > 0 && y < h - 1) add(x - 1, y + 1, 1);
+        if (x < w - 1 && y < h - 1) add(x + 1, y + 1, 1);
+        if (cnt) fills.push([i, sr / cnt, sg / cnt, sb / cnt]);
+      }
+    }
+    if (!fills.length) break;
+    for (const f of fills) {
+      const i = f[0];
+      R[i] = f[1];
+      G[i] = f[2];
+      B[i] = f[3];
+      known[i] = 1;
+      remaining--;
+    }
+  }
+  // Smooth the filled pixels so the layers blend into each other.
+  const tmpR = new Float32Array(n);
+  const tmpG = new Float32Array(n);
+  const tmpB = new Float32Array(n);
+  for (let p = 0; p < rounds; p++) {
+    tmpR.set(R);
+    tmpG.set(G);
+    tmpB.set(B);
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const i = row + x;
+        if (!mask[i]) continue;
+        R[i] = (tmpR[i] * 4 + tmpR[i - 1] + tmpR[i + 1] + tmpR[i - w] + tmpR[i + w]) / 8;
+        G[i] = (tmpG[i] * 4 + tmpG[i - 1] + tmpG[i + 1] + tmpG[i - w] + tmpG[i + w]) / 8;
+        B[i] = (tmpB[i] * 4 + tmpB[i - 1] + tmpB[i + 1] + tmpB[i - w] + tmpB[i + w]) / 8;
+      }
+    }
+  }
+}
+
+function inpaintRegion(ctx, r) {
+  try {
+    const W = ctx.canvas.width;
+    const H = ctx.canvas.height;
+    // Glowing letters, SFX and floating captions sit on artwork with a wide
+    // halo, so erase a wider area and pull a bigger margin of art around it.
+    const glowLike = Boolean(r.glow) || r.kind === 'sfx' || r.kind === 'sign';
+    const pad = Math.max(glowLike ? 10 : 4, Math.round(Math.min(r.box.w, r.box.h) * (glowLike ? 0.3 : 0.06)));
+    const [rcx, rcy] = boxCenter(r.box);
+    const rot = Number(r.rot) || 0;
+    const grow = Math.max(glowLike ? 2 : 1, Math.min(r.box.w, r.box.h) * (glowLike ? 0.09 : 0.01));
+    let cx = 0;
+    let cy = 0;
+    const basePoly = bubblePoly(r);
+    if (!basePoly) return;
+    for (const [x, y] of basePoly) { cx += x; cy += y; }
+    cx /= basePoly.length;
+    cy /= basePoly.length;
+    // Rotate the erase polygon with the bubble (around the box centre).
+    const polyPage = basePoly.map(([x, y]) => {
+      const dx = x - cx;
+      const dy = y - cy;
+      const len = Math.hypot(dx, dy) || 1;
+      return rotPoint(x + (dx / len) * grow, y + (dy / len) * grow, rcx, rcy, rot);
+    });
+    const pxs = polyPage.map((p) => p[0]);
+    const pys = polyPage.map((p) => p[1]);
+    const x0 = clamp(Math.floor(Math.min(r.box.x, ...pxs) - pad), 0, W - 1);
+    const y0 = clamp(Math.floor(Math.min(r.box.y, ...pys) - pad), 0, H - 1);
+    const x1 = clamp(Math.ceil(Math.max(r.box.x + r.box.w, ...pxs) + pad), 0, W - 1);
+    const y1 = clamp(Math.ceil(Math.max(r.box.y + r.box.h, ...pys) + pad), 0, H - 1);
+    const w = x1 - x0 + 1;
+    const h = y1 - y0 + 1;
+    if (w < 5 || h < 5) return;
+    const img = ctx.getImageData(x0, y0, w, h);
+    const d = img.data;
+    const poly = polyPage.map(([x, y]) => [x - x0, y - y0]);
+
+    const mask = new Uint8Array(w * h);
+    let masked = 0;
+    // Collect every colour the original letters can have, so the mask follows
+    // the letter shapes instead of covering the whole bubble at once.
+    const inkColors = [];
+    const addInk = (hex) => { const c = parseHex(hex); if (c) inkColors.push(hexToRgb(c)); };
+    addInk(r.color || '#000000');
+    const c2 = color2For(r); if (c2) addInk(c2);
+    if (r.glow) addInk(glowColorFor(r));
+    if (r.outlineColor) addInk(r.outlineColor);
+    if (Array.isArray(r.parts)) {
+      for (const p of r.parts) {
+        if (p && p.color) addInk(p.color);
+        if (p && p.color2) addInk(p.color2);
+        if (p && p.glow) addInk(p.glowColor || r.glowColor);
+        if (p && p.outline) addInk(p.outline);
+      }
+    }
+    if (!inkColors.length) addInk('#000000');
+    const nearAny = (j, tol) => inkColors.some((c) => Math.abs(d[j] - c[0]) < tol && Math.abs(d[j + 1] - c[1]) < tol && Math.abs(d[j + 2] - c[2]) < tol);
+    const corners = [
+      [r.box.x, r.box.y], [r.box.x + r.box.w, r.box.y],
+      [r.box.x + r.box.w, r.box.y + r.box.h], [r.box.x, r.box.y + r.box.h],
+    ].map(([x, y]) => rotPoint(x, y, rcx, rcy, rot));
+    const bx0 = Math.min(...corners.map((p) => p[0])) - x0 - 6;
+    const bx1 = Math.max(...corners.map((p) => p[0])) - x0 + 6;
+    const by0 = Math.min(...corners.map((p) => p[1])) - y0 - 6;
+    const by1 = Math.max(...corners.map((p) => p[1])) - y0 + 6;
+    let polyAreaPx = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const inPoly = pointInPoly(x + 0.5, y + 0.5, poly);
+        if (inPoly) polyAreaPx++;
+        // Mask only pixels that look like the original letters (ink/glow/
+        // outline), so the background between and around letters stays
+        // untouched and the clean result blends in smoothly.
+        let m = false;
+        // Effects (glow / SFX / signs) also mask only the letter-colour
+        // pixels, same as normal bubbles.
+        const tol = 55;
+        if (inPoly) {
+          const j = (y * w + x) * 4;
+          if (nearAny(j, tol)) m = true;
+        }
+        if (!m && x >= bx0 && x <= bx1 && y >= by0 && y <= by1) {
+          const j = (y * w + x) * 4;
+          if (nearAny(j, tol)) m = true;
+        }
+        if (m) { mask[y * w + x] = 1; masked++; }
+      }
+    }
+    // If colour detection found almost nothing (e.g. low-contrast text), fall
+    // back to cleaning the whole text block so no glyphs are left behind.
+    if (masked < Math.max(10, Math.round(polyAreaPx * 0.01))) {
+      mask.fill(0);
+      masked = 0;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (pointInPoly(x + 0.5, y + 0.5, poly)) { mask[y * w + x] = 1; masked++; }
+        }
+      }
+    }
+    if (!masked) return;
+    // Grow the mask a little to swallow anti-aliased edges and glow halos.
+    const dil = glowLike ? Math.max(5, Math.min(10, Math.round(Math.min(r.box.w, r.box.h) * 0.05))) : 2;
+    for (let k = 0; k < dil; k++) {
+      const src = mask.slice();
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (!src[y * w + x]) continue;
+          for (let dy = -1; dy <= 1; dy++) {
+            const yy = y + dy;
+            if (yy < 0 || yy >= h) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              const xx = x + dx;
+              if (xx >= 0 && xx < w) mask[yy * w + xx] = 1;
+            }
+          }
+        }
+      }
+    }
+
+    const n = w * h;
+    const R = new Float32Array(n);
+    const G = new Float32Array(n);
+    const B = new Float32Array(n);
+    let sr = 0;
+    let sg = 0;
+    let sb = 0;
+    let cnt = 0;
+    for (let i = 0; i < n; i++) {
+      const j = i * 4;
+      if (!mask[i]) { sr += d[j]; sg += d[j + 1]; sb += d[j + 2]; cnt++; }
+    }
+    if (!cnt) return;
+    const ar = sr / cnt;
+    const ag = sg / cnt;
+    const ab = sb / cnt;
+    for (let i = 0; i < n; i++) {
+      const j = i * 4;
+      if (mask[i]) { R[i] = ar; G[i] = ag; B[i] = ab; }
+      else { R[i] = d[j]; G[i] = d[j + 1]; B[i] = d[j + 2]; }
+    }
+    peelFill(R, G, B, mask, w, h, glowLike ? 7 : 4);
+    for (let i = 0; i < n; i++) {
+      if (!mask[i]) continue;
+      const j = i * 4;
+      d[j] = Math.round(clamp(R[i], 0, 255));
+      d[j + 1] = Math.round(clamp(G[i], 0, 255));
+      d[j + 2] = Math.round(clamp(B[i], 0, 255));
+      d[j + 3] = 255;
+    }
+    ctx.putImageData(img, x0, y0);
+    // Remember the cleaned result, so a moved or resized bubble keeps the same
+    // cleaned background instead of a flat colour patch.
+    const curRot = Number(r.rot) || 0;
+    if (!r.moved && !r._noPatch && (!r._patch || r._patchRot !== curRot)) {
+      capturePatch(ctx, r, mask, x0, y0, w, h);
+      r._patchRot = curRot;
+    }
+  } catch {
+    // If anything goes wrong (huge region, tainted canvas), fall back to fill.
+    fillErase(ctx, r);
+  }
+}
+
+// Save the cleaned pixels of one region into a small canvas stored on the
+// region. Offsets are relative to the region box at the time of cleaning.
+function capturePatch(ctx, r, mask, x0, y0, w, h) {
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!mask[y * w + x]) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (maxX < minX || maxY < minY) return;
+  const pw = maxX - minX + 1;
+  const ph = maxY - minY + 1;
+  const c = document.createElement('canvas');
+  c.width = pw;
+  c.height = ph;
+  c.getContext('2d').drawImage(ctx.canvas, x0 + minX, y0 + minY, pw, ph, 0, 0, pw, ph);
+  r._patch = {
+    canvas: c,
+    ox: (x0 + minX) - r.box.x,
+    oy: (y0 + minY) - r.box.y,
+    w: pw,
+    h: ph,
+    // Geometry at the time of cleaning, so the patch can follow the bubble.
+    box: { ...r.box },
+    shape: Array.isArray(bubblePoly(r)) ? bubblePoly(r).map(([x, y]) => [x, y]) : null,
+    rot: Number(r.rot) || 0,
+  };
+}
+
+// Outline polygon of a patch, mapped into the bubble's current box (scaled,
+// then rotated with the bubble). Page coordinates.
+function patchPoly(p, r) {
+  if (!p || !p.box || !Array.isArray(p.shape) || p.shape.length < 3) return null;
+  const base = p.box;
+  const b = r.box;
+  const bc = boxCenter(base);
+  const nc = boxCenter(b);
+  const sx = b.w / base.w;
+  const sy = b.h / base.h;
+  const prot = Number(p.rot) || 0;
+  const drot = (Number(r.rot) || 0) - prot;
+  return p.shape.map(([x, y]) => {
+    const [px, py] = rotPoint(x, y, bc[0], bc[1], prot);
+    const qx = nc[0] + (px - bc[0]) * sx;
+    const qy = nc[1] + (py - bc[1]) * sy;
+    return rotPoint(qx, qy, nc[0], nc[1], drot);
+  });
+}
+
+// Draw the saved cleaned background at the bubble's current position, scaled
+// and rotated with the bubble and clipped to the bubble outline.
+function drawPatch(ctx, r) {
+  const p = r._patch;
+  if (!p || !p.canvas || !p.box || p.box.w < 1 || p.box.h < 1) return;
+  const base = p.box;
+  const b = r.box;
+  const sx = b.w / base.w;
+  const sy = b.h / base.h;
+  const drot = (Number(r.rot) || 0) - (Number(p.rot) || 0);
+  const nc = boxCenter(b);
+  ctx.save();
+  const poly = patchPoly(p, r);
+  if (poly) {
+    const [pcx, pcy] = polyCenter(poly);
+    ctx.beginPath();
+    poly.forEach(([x, y], i) => {
+      const gx = pcx + (x - pcx) * 1.02;
+      const gy = pcy + (y - pcy) * 1.02;
+      if (i) ctx.lineTo(gx, gy); else ctx.moveTo(gx, gy);
+    });
+    ctx.closePath();
+    ctx.clip();
+  }
+  if (drot) {
+    ctx.translate(nc[0], nc[1]);
+    ctx.rotate(degRad(drot));
+    ctx.translate(-nc[0], -nc[1]);
+  }
+  ctx.drawImage(p.canvas, b.x + p.ox * sx, b.y + p.oy * sy, p.w * sx, p.h * sy);
+  ctx.restore();
+}
+
+function shiftGhost(g, dy) {
+  return {
+    ...g,
+    box: { ...g.box, y: g.box.y + dy },
+    shape: Array.isArray(g.shape) ? g.shape.map(([x, y]) => [x, y + dy]) : null,
+    rot: Number(g.rot) || 0,
+  };
+}
+
+// Manual clean for a rectangle the user draws on the page. If the area is one
+// solid colour (text left inside a bubble) it is filled with that colour;
+// otherwise the surrounding artwork is diffused inward so leftover text blends.
+function inpaintRect(ctx, box) {
+  try {
+    const W = ctx.canvas.width;
+    const H = ctx.canvas.height;
+    const bx0 = clamp(Math.floor(box.x), 0, W - 1);
+    const by0 = clamp(Math.floor(box.y), 0, H - 1);
+    const bx1 = clamp(Math.ceil(box.x + box.w) - 1, 0, W - 1);
+    const by1 = clamp(Math.ceil(box.y + box.h) - 1, 0, H - 1);
+    const rw = bx1 - bx0 + 1;
+    const rh = by1 - by0 + 1;
+    if (rw < 3 || rh < 3) return;
+    const pad = Math.max(8, Math.round(Math.min(rw, rh) * 0.35));
+    const x0 = clamp(bx0 - pad, 0, W - 1);
+    const y0 = clamp(by0 - pad, 0, H - 1);
+    const x1 = clamp(bx1 + pad, 0, W - 1);
+    const y1 = clamp(by1 + pad, 0, H - 1);
+    const w = x1 - x0 + 1;
+    const h = y1 - y0 + 1;
+    const img = ctx.getImageData(x0, y0, w, h);
+    const d = img.data;
+    const rx = bx0 - x0;
+    const ry = by0 - y0;
+
+    // Sample a ring just outside the box to check for one solid colour.
+    const buckets = new Map();
+    let total = 0;
+    const sample = (px, py) => {
+      if (px < 0 || py < 0 || px >= w || py >= h) return;
+      const j = (py * w + px) * 4;
+      const key = ((d[j] >> 4) << 8) | ((d[j + 1] >> 4) << 4) | (d[j + 2] >> 4);
+      const e = buckets.get(key) || { n: 0, r: 0, g: 0, b: 0 };
+      e.n++; e.r += d[j]; e.g += d[j + 1]; e.b += d[j + 2];
+      buckets.set(key, e);
+      total++;
+    };
+    const off = 2;
+    const stepX = Math.max(1, Math.round(rw / 24));
+    const stepY = Math.max(1, Math.round(rh / 24));
+    for (let x = bx0; x <= bx1; x += stepX) {
+      for (const o of [off, off + 1]) {
+        sample(x - x0, by0 - y0 - o);
+        sample(x - x0, by1 - y0 + o);
+      }
+    }
+    for (let y = by0; y <= by1; y += stepY) {
+      for (const o of [off, off + 1]) {
+        sample(bx0 - x0 - o, y - y0);
+        sample(bx1 - x0 + o, y - y0);
+      }
+    }
+    let best = null;
+    for (const e of buckets.values()) if (!best || e.n > best.n) best = e;
+    if (best && total >= 8 && best.n / total >= 0.8) {
+      ctx.fillStyle = rgbToHex(best.r / best.n, best.g / best.n, best.b / best.n);
+      ctx.fillRect(bx0, by0, rw, rh);
+      return;
+    }
+
+    // Heat-diffusion fill over the whole rectangle.
+    const n = w * h;
+    const R = new Float32Array(n);
+    const G = new Float32Array(n);
+    const B = new Float32Array(n);
+    const mask = new Uint8Array(n);
+    for (let y = ry; y < ry + rh; y++) {
+      for (let x = rx; x < rx + rw; x++) mask[y * w + x] = 1;
+    }
+    let sr = 0;
+    let sg = 0;
+    let sb = 0;
+    let cnt = 0;
+    for (let i = 0; i < n; i++) {
+      const j = i * 4;
+      if (!mask[i]) { sr += d[j]; sg += d[j + 1]; sb += d[j + 2]; cnt++; }
+    }
+    if (!cnt) return;
+    const ar = sr / cnt;
+    const ag = sg / cnt;
+    const ab = sb / cnt;
+    for (let i = 0; i < n; i++) {
+      const j = i * 4;
+      if (mask[i]) { R[i] = ar; G[i] = ag; B[i] = ab; }
+      else { R[i] = d[j]; G[i] = d[j + 1]; B[i] = d[j + 2]; }
+    }
+    peelFill(R, G, B, mask, w, h);
+    for (let y = ry; y < ry + rh; y++) {
+      for (let x = rx; x < rx + rw; x++) {
+        const i = y * w + x;
+        const j = i * 4;
+        d[j] = Math.round(clamp(R[i], 0, 255));
+        d[j + 1] = Math.round(clamp(G[i], 0, 255));
+        d[j + 2] = Math.round(clamp(B[i], 0, 255));
+        d[j + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, x0, y0);
+  } catch {
+    // Fallback: cover the box with the dominant border colour.
+    const W = ctx.canvas.width;
+    const H = ctx.canvas.height;
+    const bx0 = clamp(Math.floor(box.x), 0, W - 1);
+    const by0 = clamp(Math.floor(box.y), 0, H - 1);
+    const bx1 = clamp(Math.ceil(box.x + box.w) - 1, 0, W - 1);
+    const by1 = clamp(Math.ceil(box.y + box.h) - 1, 0, H - 1);
+    const rw = bx1 - bx0 + 1;
+    const rh = by1 - by0 + 1;
+    if (rw < 1 || rh < 1) return;
+    const d = ctx.getImageData(bx0, by0, 1, 1).data;
+    ctx.fillStyle = rgbToHex(d[0], d[1], d[2]);
+    ctx.fillRect(bx0, by0, rw, rh);
+  }
+}
+
+function parseHex(value) {
+  if (typeof value !== 'string') return null;
+  const s = value.trim();
+  if (/^#[0-9a-f]{6}$/i.test(s)) return s.toLowerCase();
+  if (/^#[0-9a-f]{3}$/i.test(s)) return '#' + s.slice(1).split('').map((c) => c + c).join('').toLowerCase();
+  return null;
+}
+
+function planChunks(page) {
+  const W = page.width;
+  const H = page.height;
+  if (H <= W * 2.2) return [{ index: 0, x: 0, y: 0, w: W, h: H, skipTop: 0 }];
+  let chunkH = Math.round(W * 1.35);
+  const overlap = Math.round(chunkH * 0.1);
+  const maxChunks = 10;
+  if (H / (chunkH - overlap) > maxChunks) chunkH = Math.ceil(H / maxChunks) + overlap;
+  const step = chunkH - overlap;
+  const chunks = [];
+  let y = 0;
+  let i = 0;
+  while (y < H && i < maxChunks + 2) {
+    const h = Math.min(chunkH, H - y);
+    chunks.push({ index: i, x: 0, y, w: W, h, skipTop: i > 0 ? overlap : 0 });
+    if (y + h >= H) break;
+    y += step;
+    i++;
+  }
+  return chunks;
+}
+
+function chunkToDataUrl(page, chunk) {
+  const c = document.createElement('canvas');
+  const scale = Math.min(1, 1600 / Math.max(chunk.w, chunk.h));
+  c.width = Math.max(1, Math.round(chunk.w * scale));
+  c.height = Math.max(1, Math.round(chunk.h * scale));
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(page.img, chunk.x, chunk.y, chunk.w, chunk.h, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.9);
+}
+
+function mapRegion(raw, chunk, page) {
+  if (!raw || !Array.isArray(raw.box) || raw.box.length !== 4) return null;
+  const num = (v) => (Number.isFinite(+v) ? +v : 0);
+  let [x0, y0, x1, y1] = raw.box.map((v) => clamp(num(v), 0, NORM));
+  if (x1 < x0) [x0, x1] = [x1, x0];
+  if (y1 < y0) [y0, y1] = [y1, y0];
+  const sx = chunk.w / NORM;
+  const sy = chunk.h / NORM;
+  const box = {
+    x: chunk.x + x0 * sx,
+    y: chunk.y + y0 * sy,
+    w: Math.max(4, (x1 - x0) * sx),
+    h: Math.max(4, (y1 - y0) * sy),
+  };
+  let shape = null;
+  if (Array.isArray(raw.shape) && raw.shape.length >= 3) {
+    const pts = raw.shape
+      .filter((p) => Array.isArray(p) && p.length >= 2)
+      .map((p) => [chunk.x + clamp(num(p[0]), 0, NORM) * sx, chunk.y + clamp(num(p[1]), 0, NORM) * sy]);
+    if (pts.length >= 3) shape = pts;
+  }
+  // The box and the outline must describe the same bubble. When the model's
+  // box sits far from its own outline, trust the outline and take its bounds
+  // as the box, so text and clean stay on the bubble.
+  if (shape) {
+    const xs = shape.map((p) => p[0]);
+    const ys = shape.map((p) => p[1]);
+    const sb = { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
+    const scx = (sb.x0 + sb.x1) / 2;
+    const scy = (sb.y0 + sb.y1) / 2;
+    const bcx = box.x + box.w / 2;
+    const bcy = box.y + box.h / 2;
+    const far = Math.abs(scx - bcx) > box.w * 0.25 || Math.abs(scy - bcy) > box.h * 0.25
+      || (sb.x1 - sb.x0) > box.w * 1.8 || (sb.y1 - sb.y0) > box.h * 1.8
+      || (sb.x1 - sb.x0) < box.w * 0.5 || (sb.y1 - sb.y0) < box.h * 0.5;
+    if (far) {
+      const m = Math.min(page.width, page.height) * 0.004;
+      box.x = Math.max(0, sb.x0 - m);
+      box.y = Math.max(0, sb.y0 - m);
+      box.w = Math.max(4, Math.min(page.width, sb.x1 + m) - box.x);
+      box.h = Math.max(4, Math.min(page.height, sb.y1 + m) - box.y);
+    }
+  }
+  const shapeFrac = shape ? shapeFractions(shape, box) : null;
+  const original = String(raw.original ?? '').trim();
+  const translation = String(raw.translation ?? '').trim();
+  if (!original && !translation) return null;
+
+  let fill = parseHex(raw.bg);
+  // Sample the real bubble colour from the artwork that sits just inside the
+  // bubble outline; that matches the page better than the model's colour guess.
+  const sampled = shape && shape.length >= 3 ? autoBg(page, box, shape) : null;
+  if (sampled) fill = sampled.hex;
+  if (!fill) fill = autoBg(page, box).hex;
+  const artBg = Boolean(sampled && !sampled.uniform);
+  if (state.style.boxTouched) fill = state.style.boxColor;
+  const ink = state.style.colorTouched ? state.style.textColor : (parseHex(raw.color) || (luminance(fill) < 0.45 ? '#ffffff' : '#141414'));
+  const color2 = state.style.colorTouched ? null : parseHex(raw.color2);
+  const gradientAngle = Number.isFinite(+raw.gradientAngle) ? clamp(Math.round(+raw.gradientAngle), 0, 359) : 90;
+  const outlineColor = parseHex(raw.outline);
+  const glowColor = parseHex(raw.glowColor);
+  let parts = normalizeParts(raw.parts, {
+    color: ink,
+    color2,
+    gradientAngle,
+    font: FONT_STACKS[raw.font] ? raw.font : 'sans',
+    bold: raw.bold !== false,
+    italic: Boolean(raw.italic),
+  });
+  // A forced global text colour wins over the per-part colours.
+  if (parts && state.style.colorTouched) parts = parts.map((p) => ({ ...p, color: ink, color2: null }));
+  // Keep the model's relative sizes close to the original lettering; the user
+  // can still change the size with the sliders.
+  if (parts) parts = parts.map((p) => ({ ...p, size: clamp(Number(p.size) || 1, 1, 1.8) }));
+
+  return {
+    id: uid(),
+    box,
+    shape,
+    shapeFrac,
+    shapeStyle: 'auto',
+    place: 'auto',
+    original,
+    translation,
+    kind: raw.kind || 'speech',
+    fill,
+    color: ink,
+    color2,
+    gradientAngle,
+    bold: raw.bold !== false,
+    italic: Boolean(raw.italic),
+    align: ['left', 'center', 'right'].includes(raw.align) ? raw.align : 'center',
+    font: FONT_STACKS[raw.font] ? raw.font : 'sans',
+    fontPick: '',
+    fontSize: null,
+    outlineColor,
+    glowColor,
+    glow: Boolean(raw.glow),
+    parts,
+    angle: regionTextAngle(raw),
+    size: clamp(Number(raw.size) || 1, 1, 1.8),
+    offset: Array.isArray(raw.offset) && raw.offset.length >= 2
+      ? [clamp(Math.round(num(raw.offset[0])), 0, 1000), clamp(Math.round(num(raw.offset[1])), 0, 1000)]
+      : [500, 500],
+    artBg,
+    moved: false,
+    visible: true,
+    rot: 0,
+    skewX: 0,
+    skewY: 0,
+    image: null,
+    _img: null,
+    opacity: null,
+  };
+}
+
+
+/* =========================================================
+   Drawing
+   ========================================================= */
+
+function roundRectPath(ctx, x, y, w, h, r) {
+  const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.moveTo(x + rr, y);
+  ctx.lineTo(x + w - rr, y);
+  ctx.arcTo(x + w, y, x + w, y + rr, rr);
+  ctx.lineTo(x + w, y + h - rr);
+  ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+  ctx.lineTo(x + rr, y + h);
+  ctx.arcTo(x, y + h, x, y + h - rr, rr);
+  ctx.lineTo(x, y + rr);
+  ctx.arcTo(x, y, x + rr, y, rr);
+  ctx.closePath();
+}
+
+// Polygon outline for a box, for the shape picker (bubble shapes that are not
+// taken from the original artwork). 'auto' returns null (handled elsewhere).
+function boxShapePoly(b, style) {
+  const { x, y, w, h } = b;
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const pts = [];
+  if (style === 'ellipse') {
+    for (let i = 0; i < 28; i++) {
+      const a = (i / 28) * Math.PI * 2;
+      pts.push([cx + Math.cos(a) * (w / 2), cy + Math.sin(a) * (h / 2)]);
+    }
+    return pts;
+  }
+  if (style === 'cloud') {
+    // Puffy thought-bubble: round bumps around an ellipse (quadratic arcs).
+    const bumps = 12;
+    const per = 6;
+    for (let k = 0; k < bumps; k++) {
+      const a0 = (k / bumps) * Math.PI * 2;
+      const a1 = ((k + 1) / bumps) * Math.PI * 2;
+      const p0 = [cx + Math.cos(a0) * (w / 2) * 0.86, cy + Math.sin(a0) * (h / 2) * 0.86];
+      const p1 = [cx + Math.cos(a1) * (w / 2) * 0.86, cy + Math.sin(a1) * (h / 2) * 0.86];
+      const mx = (p0[0] + p1[0]) / 2;
+      const my = (p0[1] + p1[1]) / 2;
+      const nx = mx - cx;
+      const ny = my - cy;
+      const nl = Math.hypot(nx, ny) || 1;
+      const chord = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+      const ctrl = [mx + (nx / nl) * chord * 0.62, my + (ny / nl) * chord * 0.62];
+      for (let s = 0; s < per; s++) {
+        const t = s / per;
+        const u = 1 - t;
+        pts.push([
+          u * u * p0[0] + 2 * u * t * ctrl[0] + t * t * p1[0],
+          u * u * p0[1] + 2 * u * t * ctrl[1] + t * t * p1[1],
+        ]);
+      }
+    }
+    return pts;
+  }
+  if (style === 'burst') {
+    const n = 16;
+    for (let i = 0; i < n * 2; i++) {
+      const a = (i / (n * 2)) * Math.PI * 2 - Math.PI / 2;
+      const k = i % 2 ? 0.76 : 1;
+      pts.push([cx + Math.cos(a) * (w / 2) * k, cy + Math.sin(a) * (h / 2) * k]);
+    }
+    return pts;
+  }
+  if (style === 'round' || style === 'pill' || style === 'rect' || style === 'auto') {
+    const r = style === 'pill' ? Math.min(w, h) / 2
+      : style === 'rect' || style === 'auto' ? 0 : Math.min(w, h) * 0.32;
+    const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+    if (rr < 0.5) return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+    const corners = [
+      [x + w - rr, y + rr, -Math.PI / 2, 0],
+      [x + w - rr, y + h - rr, 0, Math.PI / 2],
+      [x + rr, y + h - rr, Math.PI / 2, Math.PI],
+      [x + rr, y + rr, Math.PI, Math.PI * 1.5],
+    ];
+    for (const [ccx, ccy, a0, a1] of corners) {
+      for (let s = 0; s <= 4; s++) {
+        const a = a0 + (a1 - a0) * (s / 4);
+        pts.push([ccx + Math.cos(a) * rr, ccy + Math.sin(a) * rr]);
+      }
+    }
+    return pts;
+  }
+  return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+}
+
+function erasePath(ctx, r) {
+  ctx.beginPath();
+  // The outline (AI shape or picked shape) follows the box when moved/resized,
+  // so the cleaned area always sits on the bubble at its current position.
+  const poly = bubblePoly(r);
+  if (poly) {
+    poly.forEach(([x, y], i) => { if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
+    ctx.closePath();
+    return;
+  }
+  const radius = r.kind === 'narration' || r.kind === 'sign'
+    ? Math.min(r.box.w, r.box.h) * 0.06
+    : Math.min(r.box.w, r.box.h) * 0.32;
+  roundRectPath(ctx, r.box.x + 1, r.box.y + 1, Math.max(1, r.box.w - 2), Math.max(1, r.box.h - 2), radius);
+}
+
+// Fill the erase shape, then stroke its edge with the same colour so the
+// anti-aliased rim of the old letters is covered too (clean in one pass).
+function fillErase(ctx, r, cover = false) {
+  const alpha = fillAlpha(r);
+  const [ecx, ecy] = boxCenter(r.box);
+  const rot = Number(r.rot) || 0;
+  ctx.save();
+  if (rot) {
+    // Rotate the fill patch with the bubble, around the box centre.
+    ctx.translate(ecx, ecy);
+    ctx.rotate(degRad(rot));
+    ctx.translate(-ecx, -ecy);
+  }
+  if (cover) {
+    // Solid patch over the whole box rectangle.
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = r.fill;
+    ctx.fillRect(r.box.x, r.box.y, r.box.w, r.box.h);
+    ctx.globalAlpha = 1;
+    ctx.restore();
+    return;
+  }
+  erasePath(ctx, r);
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = r.fill;
+  ctx.fill();
+  ctx.strokeStyle = r.fill;
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = Math.max(2, Math.min(r.box.w, r.box.h) * 0.02);
+  ctx.stroke();
+  // Safety net: also clean the central part of the box, in case the bubble
+  // polygon misses a line of text. Speech bubbles use a 15% inset so the
+  // corners stay inside the round outline; rectangular boxes can use more.
+  if (bubblePoly(r)) {
+    const k = r.kind === 'narration' || r.kind === 'sign' ? 0.06 : r.kind === 'sfx' ? 0.1 : 0.15;
+    const inset = Math.min(r.box.w, r.box.h) * k;
+    const w = r.box.w - inset * 2;
+    const h = r.box.h - inset * 2;
+    if (w > 2 && h > 2) {
+      ctx.beginPath();
+      roundRectPath(ctx, r.box.x + inset, r.box.y + inset, w, h, Math.min(w, h) * 0.12);
+      ctx.fill();
+    }
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+function hasContent(r) {
+  return Boolean((r.translation || '').trim() || r.image);
+}
+
+function fillAlpha(r = null) {
+  const v = (r && r.opacity != null) ? r.opacity : state.style.opacity;
+  return clamp(Number(v) || 0, 0, 100) / 100;
+}
+
+function fontScale() {
+  return (Number(state.style.fontSize) || 14) / 14;
+}
+
+// "เริ่มคลีนใหม่": clean the bubble's current position fresh from the artwork
+// around it and resample the background colour, so the colours match where the
+// bubble sits now. Every old spot stays clean.
+function recleanRegion(page, r) {
+  if (!page || !r) return;
+  r.ghosts = null;
+  // Older regions may not have the outline in box-relative form yet; keep the
+  // outline the bubble had, moved/scaled with the box.
+  if (!Array.isArray(r.shapeFrac) || r.shapeFrac.length < 3) {
+    const p = r._patch;
+    if (p && p.box && p.box.w > 0 && p.box.h > 0 && Array.isArray(p.shape) && p.shape.length >= 3) {
+      r.shapeFrac = shapeFractions(p.shape, p.box);
+    } else if (Array.isArray(r.shape) && r.shape.length >= 3 && !r.moved) {
+      r.shapeFrac = shapeFractions(r.shape, r.box);
+    } else if (r.moved) {
+      // Absolute outline coordinates are stale after a move; drop them so the
+      // bubble falls back to its box instead of cleaning the wrong spot.
+      r.shape = null;
+    }
+  }
+  r._patch = null;
+  r._patchRot = null;
+  r.moved = false;
+  // Sample the artwork at the new spot for the fill colour / art background.
+  // The outline does not change here, so the text size stays the same.
+  const sampled = autoBg(page, r.box, bubblePoly(r));
+  if (sampled) {
+    r.artBg = !sampled.uniform;
+    if (!state.style.boxTouched) r.fill = sampled.hex;
+  }
+  drawBase(page);
+  applyOverlayFonts(page);
+  updateBubbleTools(page);
+  toast('เริ่มคลีนพื้นหลังใหม่แล้ว');
+}
+
+function cleanRegion(ctx, r) {
+  const place = r.place || 'auto';
+  if (place === 'none') return; // keep the original artwork, text is drawn on top
+  if (r.moved && place === 'auto' && (r.shapeStyle || 'auto') === 'auto' && r._patch && !state.style.boxTouched) {
+    // A cleaned bubble keeps its cleaned artwork when it is moved or resized,
+    // instead of getting covered by a flat colour patch.
+    drawPatch(ctx, r);
+    return;
+  }
+  if (place === 'box') {
+    // Solid patch over the whole box rectangle.
+    fillErase(ctx, r, true);
+    return;
+  }
+  if (place === 'shape') {
+    // Erase the original text following the bubble outline (never inpaint).
+    fillErase(ctx, r);
+    return;
+  }
+  if ((r.shapeStyle || 'auto') !== 'auto') {
+    // The user picked a bubble shape: paint the patch in that shape.
+    fillErase(ctx, r);
+    return;
+  }
+  if (r.artBg && !r.moved && !state.style.boxTouched && bubblePoly(r)) {
+    inpaintRegion(ctx, r);
+    return;
+  }
+  fillErase(ctx, r);
+}
+
+function foreignRegionsFor(page) {
+  const pageIndex = state.pages.indexOf(page);
+  if (pageIndex < 0) return [];
+  const cumBefore = (idx) => { let h = 0; for (let i = 0; i < idx; i++) h += state.pages[i].height; return h; };
+  const dstTop = cumBefore(pageIndex);
+  const out = [];
+  for (let k = 0; k < state.pages.length; k++) {
+    if (k === pageIndex) continue;
+    const srcPage = state.pages[k];
+    if (srcPage.width !== page.width || srcPage.height !== page.height) continue;
+    const srcTop = cumBefore(k);
+    const shift = srcTop - dstTop;
+    for (const r of srcPage.regions) {
+      if (!r.visible || !hasContent(r)) continue;
+      const cTop = srcTop + r.box.y;
+      const cBottom = cTop + r.box.h;
+      if (cBottom <= dstTop || cTop >= dstTop + page.height) continue;
+      out.push(cloneRegionShifted(r, shift));
+    }
+  }
+  return out;
+}
+
+function drawBase(page) {
+  if (!page) return;
+  const v = pageViews.get(page.id);
+  if (!v) return;
+  const ctx = v.canvas.getContext('2d');
+  ctx.clearRect(0, 0, page.width, page.height);
+  ctx.drawImage(page.img, 0, 0);
+  if (state.showOriginal) return;
+  for (const r of page.regions) {
+    if (!r.visible || !hasContent(r)) continue;
+    cleanRegion(ctx, r);
+  }
+  for (const c of page.cleans || []) inpaintRect(ctx, c.box);
+  // Foreign bubbles that overflow into this page (cross-page) are baked here,
+  // since this page's own text is handled by the live overlay.
+  const foreign = foreignRegionsFor(page);
+  for (const r of foreign) cleanRegion(ctx, r);
+  for (const r of foreign) {
+    if (!r.visible || !r.image || !r._img) continue;
+    const iw = r._img.naturalWidth || 1;
+    const ih = r._img.naturalHeight || 1;
+    const s = Math.min((r.box.w * 0.9) / iw, (r.box.h * 0.9) / ih);
+    const w = iw * s;
+    const h = ih * s;
+    ctx.save();
+    ctx.translate(r.box.x + r.box.w / 2, r.box.y + r.box.h / 2);
+    ctx.rotate(degRad(r.rot));
+    ctx.transform(1, Math.tan(degRad(r.skewY)), Math.tan(degRad(r.skewX)), 1, 0, 0);
+    ctx.drawImage(r._img, -w / 2, -h / 2, w, h);
+    ctx.restore();
+  }
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const r of foreign) {
+    const text = (r.translation || '').trim();
+    if (!r.visible || !text || r.image) continue;
+    const lay = layoutText(ctx, text, r, state.lang);
+    drawRegionText(ctx, r, lay);
+  }
+}
+
+function degRad(d) {
+  return (Number(d) || 0) * Math.PI / 180;
+}
+
+// Draw one run of text at (x, cy) with its own colour, gradient, outline and glow.
+function drawStyledText(ctx, text, x, cy, fsize, st, fill) {
+  if (!text) return;
+  const glowC = glowColorFor(st);
+  const wantOutline = state.style.outline || Boolean(st.outlineColor);
+  // Soft halo first (wide blur in the glow colour), then the main text.
+  if (st.glow) {
+    ctx.save();
+    ctx.fillStyle = glowC;
+    ctx.shadowColor = glowC;
+    ctx.shadowBlur = fsize * 0.55;
+    ctx.fillText(text, x, cy);
+    ctx.restore();
+  }
+  ctx.save();
+  ctx.fillStyle = fill;
+  if (st.glow) {
+    ctx.shadowColor = glowC;
+    ctx.shadowBlur = fsize * 0.2;
+  }
+  if (wantOutline) {
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.max(1.5, fsize * 0.12);
+    ctx.strokeStyle = strokeColorFor(st);
+    ctx.strokeText(text, x, cy);
+  }
+  ctx.fillText(text, x, cy);
+  ctx.restore();
+}
+
+// Draw the translated text of one region: bubble rotation, tilt angle, offset,
+// skew, outline and glow all follow the region settings. Each block (part) and
+// each inline run inside it uses its own style.
+function drawRegionText(ctx, r, lay) {
+  const fitW = lay.fitW || lay.area.w;
+  const total = lay.totalH;
+  const align = r.align === 'left' || r.align === 'right' ? r.align : 'center';
+  const off = regionTextOffset(r);
+  const angle = regionTextAngle(r);
+  ctx.save();
+  const tcx = r.box.x + r.box.w / 2;
+  const tcy = r.box.y + r.box.h / 2;
+  // Rotate the whole bubble (clip shape + text) around the box centre.
+  ctx.translate(tcx, tcy);
+  ctx.rotate(degRad(r.rot));
+  ctx.translate(-tcx, -tcy);
+  // Hard clip to the bubble outline, so no glyph can spill outside it.
+  traceShapePath(ctx, r, 1.02);
+  ctx.clip();
+  ctx.textAlign = 'left';
+  ctx.translate(tcx + off.dx, lay.area.y + lay.area.h / 2 + off.dy);
+  if (angle) ctx.rotate(degRad(angle));
+  ctx.transform(1, Math.tan(degRad(r.skewY)), Math.tan(degRad(r.skewX)), 1, 0, 0);
+  let y = -total / 2;
+  for (const part of lay.parts) {
+    const multiRun = part.runs && part.runs.length > 1;
+    const blockH = Math.max(1, part.blockH);
+    const widest = Math.max(1, part.widest);
+    const gx = align === 'left' ? -fitW / 2 + widest / 2 : align === 'right' ? fitW / 2 - widest / 2 : 0;
+    const gy = y + part.top + blockH / 2;
+    let ly = y + part.top;
+    for (const line of part.lines) {
+      const lfs = line.items.length ? line.fs : part.fontSize;
+      const cy = ly + line.h / 2 + lfs * 0.03;
+      let x = align === 'left' ? -fitW / 2 : align === 'right' ? fitW / 2 - line.width : -line.width / 2;
+      for (const item of line.items) {
+        const st = item.style;
+        ctx.font = fontString(item.fs, st);
+        const fill = multiRun
+          ? textFill(ctx, st, x + item.width / 2, cy, Math.max(1, item.width), line.h)
+          : textFill(ctx, st, gx, gy, widest, blockH);
+        drawStyledText(ctx, item.text, x, cy, item.fs, st, fill);
+        x += item.width;
+      }
+      ly += line.h;
+    }
+    y += part.top + blockH;
+  }
+  ctx.restore();
+}
+
+// One part of the bubble text rendered as styled HTML (editor overlay).
+function stylePartNode(node, st, scale, fsize) {
+  const align = st.align === 'left' || st.align === 'right' ? st.align : 'center';
+  node.style.fontSize = (fsize * scale) + 'px';
+  node.style.fontFamily = fontStackFor(st);
+  node.style.fontWeight = st.bold === false ? '500' : '700';
+  node.style.fontStyle = st.italic ? 'italic' : 'normal';
+  node.style.textAlign = align;
+  node.style.lineHeight = String(LINE_H);
+  const c = strokeColorFor(st);
+  const wantOutline = state.style.outline || Boolean(st.outlineColor);
+  const gc = glowColorFor(st);
+  const g = Math.max(1.2, fsize * scale * 0.16);
+  const c2 = color2For(st);
+  if (c2) {
+    node.style.color = 'transparent';
+    node.style.webkitTextFillColor = 'transparent';
+    node.style.backgroundImage = `linear-gradient(${gradientAngleOf(st) + 90}deg, ${st.color} 0%, ${c2} 100%)`;
+    node.style.webkitBackgroundClip = 'text';
+    node.style.backgroundClip = 'text';
+    node.style.textShadow = 'none';
+    const filters = [];
+    if (wantOutline) filters.push(`drop-shadow(0 0 ${Math.max(0.5, fsize * scale * 0.05).toFixed(2)}px ${c})`);
+    if (st.glow) filters.push(`drop-shadow(0 0 ${g.toFixed(2)}px ${gc})`, `drop-shadow(0 0 ${(g * 1.8).toFixed(2)}px ${gc})`);
+    node.style.filter = filters.join(' ');
+  } else {
+    node.style.color = st.color;
+    node.style.webkitTextFillColor = '';
+    node.style.backgroundImage = '';
+    node.style.webkitBackgroundClip = '';
+    node.style.backgroundClip = '';
+    node.style.filter = '';
+    const shadows = [];
+    if (wantOutline) {
+      const d = Math.max(0.6, fsize * scale * 0.07);
+      [[-d, 0], [d, 0], [0, -d], [0, d], [-d, -d], [d, d], [-d, d], [d, -d]]
+        .forEach(([x, y]) => shadows.push(`${x.toFixed(2)}px ${y.toFixed(2)}px 0 ${c}`));
+    }
+    if (st.glow) {
+      shadows.push(`0 0 ${g.toFixed(2)}px ${gc}`, `0 0 ${(g * 1.8).toFixed(2)}px ${gc}`, `0 0 ${(g * 3.2).toFixed(2)}px ${hexToRgba(gc, 0.5)}`);
+    }
+    node.style.textShadow = shadows.length ? shadows.join(', ') : 'none';
+  }
+}
+
+// Inline styles for a part: the user can select a few letters inside a bubble
+// and change only their colour, size, font, weight or slant. A run with no
+// override key inherits the part style.
+const RUN_KEYS = ['color', 'color2', 'gradientAngle', 'size', 'bold', 'italic', 'font', 'glow', 'outlineColor', 'glowColor'];
+
+function runStyleKey(run) {
+  return RUN_KEYS.map((k) => (run[k] === undefined ? '\u0000' : String(run[k]))).join('\u0001');
+}
+
+function mergeRuns(list) {
+  const out = [];
+  for (const r of list || []) {
+    if (!r || typeof r.text !== 'string' || !r.text) continue;
+    const clean = { text: r.text };
+    for (const k of RUN_KEYS) if (r[k] !== undefined) clean[k] = r[k];
+    const last = out[out.length - 1];
+    if (last && runStyleKey(last) === runStyleKey(clean)) last.text += clean.text;
+    else out.push(clean);
+  }
+  return out;
+}
+
+function splitRunsAt(runs, offset) {
+  const before = [];
+  const after = [];
+  let pos = 0;
+  for (const run of runs) {
+    const t = String(run.text || '');
+    const start = pos;
+    const end = pos + t.length;
+    pos = end;
+    if (end <= offset) before.push({ ...run });
+    else if (start >= offset) after.push({ ...run });
+    else {
+      const cut = offset - start;
+      const a = t.slice(0, cut);
+      const b = t.slice(cut);
+      if (a) before.push({ ...run, text: a });
+      if (b) after.push({ ...run, text: b });
+    }
+  }
+  return [before, after];
+}
+
+function getEditRuns(p) {
+  const text = String(p.text || '');
+  const raw = Array.isArray(p.runs) ? p.runs : null;
+  if (raw && raw.length && raw.map((x) => String(x.text || '')).join('') === text) return raw.map((x) => ({ ...x }));
+  return [{ text }];
+}
+
+// Store runs back on a part: trim the outer edges, merge equal neighbours and
+// collapse a single run into the part style itself.
+function setPartRuns(p, runs) {
+  let clean = mergeRuns(runs);
+  if (clean.length) {
+    clean[0] = { ...clean[0], text: clean[0].text.replace(/^\s+/, '') };
+    const last = clean[clean.length - 1];
+    clean[clean.length - 1] = { ...last, text: last.text.replace(/\s+$/, '') };
+  }
+  clean = clean.filter((r) => r.text);
+  if (!clean.length) {
+    p.text = '';
+    p.runs = null;
+    return;
+  }
+  if (clean.length === 1) {
+    const only = clean[0];
+    p.text = only.text;
+    for (const k of RUN_KEYS) if (only[k] !== undefined) p[k] = only[k];
+    p.runs = null;
+    return;
+  }
+  p.text = clean.map((r) => r.text).join('');
+  p.runs = clean;
+}
+
+function applyRunPatch(run, patch, reset) {
+  const out = { text: run.text };
+  if (reset) return out;
+  for (const k of RUN_KEYS) if (run[k] !== undefined) out[k] = run[k];
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (!RUN_KEYS.includes(k)) continue;
+    if (v === undefined) delete out[k];
+    else out[k] = v;
+  }
+  return out;
+}
+
+// Read the styled block back from the editor DOM into runs.
+function readSegRuns(seg, part) {
+  const out = [];
+  const baseRuns = getEditRuns(part);
+  const push = (text, src) => {
+    if (!text) return;
+    const run = { text };
+    if (src) for (const k of RUN_KEYS) if (src[k] !== undefined) run[k] = src[k];
+    out.push(run);
+  };
+  const walk = (node) => {
+    for (const ch of node.childNodes) {
+      if (ch.nodeType === 3) {
+        push(ch.nodeValue.replace(/\u00a0/g, ' '), null);
+      } else if (ch.nodeType === 1) {
+        if (ch.tagName === 'BR') { push('\n', null); continue; }
+        if (ch.classList.contains('brun') && ch.dataset.ri !== undefined) {
+          push((ch.innerText || '').replace(/\u00a0/g, ' '), baseRuns[+ch.dataset.ri] || null);
+          continue;
+        }
+        if (ch.tagName === 'DIV' || ch.tagName === 'P') {
+          if (out.length) push('\n', null);
+          walk(ch);
+          continue;
+        }
+        walk(ch);
+      }
+    }
+  };
+  walk(seg);
+  return mergeRuns(out);
+}
+
+function partSnapshot(r) {
+  return {
+    text: String(r.translation || '').trim(),
+    color: r.color,
+    color2: r.color2 ?? null,
+    gradientAngle: gradientAngleOf(r),
+    size: 1,
+    bold: r.bold !== false,
+    italic: Boolean(r.italic),
+    font: r.font || 'sans',
+    glow: Boolean(r.glow),
+    outlineColor: r.outlineColor || null,
+    glowColor: r.glowColor || null,
+    runs: null,
+  };
+}
+
+/* ---------- text selection inside a bubble ---------- */
+
+let lastSel = null;
+
+function domTextLen(node) {
+  if (!node) return 0;
+  if (node.nodeType === 3) return node.nodeValue.replace(/\u00a0/g, ' ').length;
+  if (node.nodeType === 11) {
+    let n = 0;
+    for (const ch of node.childNodes) n += domTextLen(ch);
+    return n;
+  }
+  if (node.nodeType !== 1) return 0;
+  if (node.tagName === 'BR') return 1;
+  let n = 0;
+  for (const ch of node.childNodes) n += domTextLen(ch);
+  return n;
+}
+
+function offsetInSeg(seg, container, offset) {
+  if (container === seg) {
+    let n = 0;
+    const kids = seg.childNodes;
+    for (let i = 0; i < offset && i < kids.length; i++) n += domTextLen(kids[i]);
+    return n;
+  }
+  const rng = document.createRange();
+  rng.selectNodeContents(seg);
+  try { rng.setEnd(container, offset); } catch { return 0; }
+  return domTextLen(rng.cloneContents());
+}
+
+// Character ranges of the current selection, one per styled block (part).
+function selectionRangesFor(r, t) {
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  if (range.collapsed) return null;
+  if (!t.contains(range.startContainer) || !t.contains(range.endContainer)) return null;
+  let segs = [...t.querySelectorAll('.bseg')];
+  let implicit = false;
+  if (!segs.length) { segs = [t]; implicit = true; }
+  if (!implicit && Array.isArray(r.parts) && r.parts.length && segs.length !== r.parts.length) return null;
+  const out = [];
+  segs.forEach((seg, i) => {
+    if (range.intersectsNode && !range.intersectsNode(seg)) return;
+    const full = domTextLen(seg);
+    const s = seg.contains(range.startContainer) ? offsetInSeg(seg, range.startContainer, range.startOffset) : 0;
+    const e = seg.contains(range.endContainer) ? offsetInSeg(seg, range.endContainer, range.endOffset) : full;
+    if (e > s) out.push({ i, s, e });
+  });
+  return out.length ? out : null;
+}
+
+document.addEventListener('selectionchange', () => {
+  const r = selectedRegion(currentPage());
+  if (!r) return;
+  const el = els.overlay && els.overlay.querySelector(`.bubble[data-id="${r.id}"]`);
+  const t = el && el.querySelector('.bubble-edit');
+  if (!t) return;
+  const ranges = selectionRangesFor(r, t);
+  if (ranges) lastSel = { regionId: r.id, ranges };
+});
+
+function currentBubbleSelection(r) {
+  if (!r) return null;
+  const el = els.overlay && els.overlay.querySelector(`.bubble[data-id="${r.id}"]`);
+  const t = el && el.querySelector('.bubble-edit');
+  if (!t) return null;
+  const live = selectionRangesFor(r, t);
+  if (live) return { regionId: r.id, ranges: live };
+  if (lastSel && lastSel.regionId === r.id) return lastSel;
+  return null;
+}
+
+// Apply a style patch (colour, size, font, bold, italic) only to the selected
+// letters, or clear those overrides with reset = true.
+function applySelectionPatch(r, patch, reset = false) {
+  const page = currentPage();
+  if (!page || !r) return false;
+  const sel = currentBubbleSelection(r);
+  if (!sel) {
+    toast('คลุมดำตัวอักษรในกล่องก่อน แล้วค่อยแก้สี/ขนาด/ฟอนต์เฉพาะส่วนนั้น');
+    return false;
+  }
+  if (!Array.isArray(r.parts) || !r.parts.length) r.parts = [partSnapshot(r)];
+  let changed = false;
+  for (const rg of sel.ranges) {
+    const p = r.parts[rg.i];
+    if (!p) continue;
+    const text = String(p.text || '');
+    if (!text) continue;
+    const s = clamp(rg.s, 0, text.length);
+    const e = clamp(rg.e, 0, text.length);
+    if (e <= s) continue;
+    const runs = getEditRuns(p);
+    const [left, rest] = splitRunsAt(runs, s);
+    const [mid, right] = splitRunsAt(rest, e - s);
+    if (!mid.length) continue;
+    const styled = mid.map((run) => applyRunPatch(run, patch, reset));
+    setPartRuns(p, mergeRuns([...left, ...styled, ...right]));
+    changed = true;
+  }
+  if (!changed) {
+    toast('ไม่พบตัวอักษรที่คลุมดำ');
+    return false;
+  }
+  r.translation = r.parts.map((p) => p.text).filter(Boolean).join('\n');
+  lastSel = null;
+  const el = els.overlay && els.overlay.querySelector(`.bubble[data-id="${r.id}"]`);
+  const t = el && el.querySelector('.bubble-edit');
+  if (t) {
+    delete t.dataset.parts;
+    applyFontSize(page, r, el);
+  }
+  drawBase(page);
+  const inp = els.bubbleList.querySelector(`.bl-item[data-id="${r.id}"] .bl-text-input`);
+  if (inp && inp.value !== r.translation) inp.value = r.translation;
+  syncEditorMeta(page);
+  return true;
+}
+
+// Effective style at the start of the current selection (for bold/italic toggles).
+function selectionStyleAt(r, sel) {
+  const rg = sel && sel.ranges && sel.ranges[0];
+  if (!rg) return null;
+  const parts = Array.isArray(r.parts) && r.parts.length ? r.parts : [partSnapshot(r)];
+  const p = parts[rg.i];
+  if (!p) return null;
+  const baseSt = partStyleFor(r, p);
+  const partSize = clamp(Number(p.size) || 1, 0.4, 2);
+  const runs = getEditRuns(p);
+  let pos = 0;
+  for (const run of runs) {
+    const end = pos + run.text.length;
+    if (rg.s < end || rg.s === pos) {
+      const { st, size } = runStyleFor(r, baseSt, partSize, run);
+      return { st, size };
+    }
+    pos = end;
+  }
+  return { st: partStyleFor(r, null), size: partSize };
+}
+
+function runKeyOf(run) {
+  return RUN_KEYS.map((k) => (run[k] === undefined ? '' : run[k])).join(',') + ':' + run.text;
+}
+
+function partsKey(parts) {
+  return (parts || []).map((p) => [
+    p.text, p.color, p.color2, p.gradientAngle, p.size, p.bold, p.italic, p.font, p.glow, p.outlineColor, p.glowColor,
+    Array.isArray(p.runs) ? p.runs.map(runKeyOf).join('\u0002') : '',
+  ].join('\u0001')).join('\u2029');
+}
+
+function textTransform(r) {
+  // Bubble rotation lives on .bubble; the text itself gets its own tilt angle,
+  // then the skew. CSS applies the right-most transform first, like the canvas.
+  const angle = regionTextAngle(r);
+  const skew = `skew(${Number(r.skewX) || 0}deg, ${Number(r.skewY) || 0}deg)`;
+  return angle ? `rotate(${angle}deg) ${skew}` : skew;
+}
+
+function cloneRegionShifted(r, dy) {
+  const nr = { ...r };
+  nr.box = { ...r.box, y: r.box.y + dy };
+  if (Array.isArray(r.shape)) nr.shape = r.shape.map(([x, y]) => [x, y + dy]);
+  if (Array.isArray(r.ghosts)) nr.ghosts = r.ghosts.map((g) => shiftGhost(g, dy));
+  nr.moved = true;
+  return nr;
+}
+
+// Draw the full result of one page (cleaned art + pictures + translated text).
+// When a bubble extends past its page (cross-page), the overflowing part is
+// also drawn here, shifted into this page's coordinate space, so the text
+// stays continuous across the seam. `forExport` forces every region to be
+// baked (used by PNG/ZIP/long-strip export); in the editor, the currently
+// edited page's bubbles are left to the live overlay instead (avoid double).
+function paintPage(ctx, page, forExport = false) {
+  ctx.drawImage(page.img, 0, 0);
+
+  const pageIndex = state.pages.indexOf(page);
+  const cumBefore = (idx) => { let h = 0; for (let i = 0; i < idx; i++) h += state.pages[i].height; return h; };
+  const dstTop = cumBefore(pageIndex);
+
+  // Gather every region that overlaps this page, including overflow from
+  // neighbouring pages (same dimensions only).
+  const renderRegions = [];
+  for (let k = 0; k < state.pages.length; k++) {
+    const srcPage = state.pages[k];
+    if (srcPage.width !== page.width || srcPage.height !== page.height) continue;
+    if (!forExport && srcPage.id === state.currentId) continue; // live overlay covers it
+    const srcTop = cumBefore(k);
+    const shift = srcTop - dstTop;
+    for (const r of srcPage.regions) {
+      if (!r.visible || !hasContent(r)) continue;
+      const cTop = srcTop + r.box.y;
+      const cBottom = cTop + r.box.h;
+      if (cBottom <= dstTop || cTop >= dstTop + page.height) continue;
+      if (k === pageIndex) {
+        renderRegions.push(r);
+      } else {
+        const shifted = cloneRegionShifted(r, shift);
+        renderRegions.push(shifted);
+      }
+    }
+  }
+
+  for (const r of renderRegions) {
+    cleanRegion(ctx, r);
+  }
+  for (const c of page.cleans || []) inpaintRect(ctx, c.box);
+
+  for (const r of renderRegions) {
+    if (!r.visible || !r.image || !r._img) continue;
+    const iw = r._img.naturalWidth || 1;
+    const ih = r._img.naturalHeight || 1;
+    const s = Math.min((r.box.w * 0.9) / iw, (r.box.h * 0.9) / ih);
+    const w = iw * s;
+    const h = ih * s;
+    ctx.save();
+    ctx.translate(r.box.x + r.box.w / 2, r.box.y + r.box.h / 2);
+    ctx.rotate(degRad(r.rot));
+    ctx.transform(1, Math.tan(degRad(r.skewY)), Math.tan(degRad(r.skewX)), 1, 0, 0);
+    ctx.drawImage(r._img, -w / 2, -h / 2, w, h);
+    ctx.restore();
+  }
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const r of renderRegions) {
+    const text = (r.translation || '').trim();
+    if (!r.visible || !text || r.image) continue;
+    const lay = layoutText(ctx, text, r, state.lang);
+    drawRegionText(ctx, r, lay);
+  }
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+}
+
+function renderPageCanvas(page) {
+  const canvas = document.createElement('canvas');
+  canvas.width = page.width;
+  canvas.height = page.height;
+  paintPage(canvas.getContext('2d'), page, true);
+  return autoTrimBottom(canvas);
+}
+
+function exportPage(page) {
+  return renderPageCanvas(page).toDataURL('image/png');
+}
+
+// One tall webtoon image: every translated page stacked top to bottom.
+function exportLongStrip() {
+  const pages = state.pages.filter((p) => p.regions.some((r) => hasContent(r)) || (p.cleans || []).length > 0);
+  if (!pages.length) {
+    toast('ยังไม่มีข้อความที่แปลแล้ว', true);
+    return;
+  }
+  try {
+    const canvases = pages.map((p) => renderPageCanvas(p));
+    const width = Math.max(...canvases.map((c) => c.width));
+    let totalH = 0;
+    for (const c of canvases) totalH += Math.max(1, Math.round(c.height * width / c.width));
+    const MAX_H = 30000;
+    const scale = totalH > MAX_H ? MAX_H / totalH : 1;
+    const outW = Math.max(1, Math.round(width * scale));
+    const outH = Math.max(1, Math.round(totalH * scale));
+    if (outW * outH > 200000000) {
+      toast('ภาพยาวเกินไปสำหรับเบราว์เซอร์ ลองลดจำนวนหน้า หรือส่งออกเป็นรายภาพ', true);
+      return;
+    }
+    const out = document.createElement('canvas');
+    out.width = outW;
+    out.height = outH;
+    const ctx = out.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+    let y = 0;
+    for (const c of canvases) {
+      const h = Math.max(1, Math.round(c.height * outW / c.width));
+      ctx.drawImage(c, 0, y, outW, h);
+      y += h;
+    }
+    const project = currentProject();
+    const base = safeName(project?.name || 'manga');
+    triggerDownload(out.toDataURL('image/png'), `${base}-${state.lang}-long.png`);
+    toast(scale < 1
+      ? `รวม ${pages.length} หน้าเป็นภาพยาวแล้ว (ย่อขนาดลงเพื่อให้พอดี)`
+      : `รวม ${pages.length} หน้าเป็นภาพยาวแล้ว`);
+  } catch (err) {
+    toast('สร้างภาพยาวไม่สำเร็จ: ' + (err?.message || err), true);
+  }
+}
+
+function autoTrimBottom(canvas) {
+  if (!state.style.autoTrim) return canvas;
+  try {
+    const w = canvas.width;
+    const h = canvas.height;
+    const data = canvas.getContext('2d').getImageData(0, 0, w, h).data;
+    const isBlankRow = (y) => {
+      const row = y * w * 4;
+      for (let x = 0; x < w; x++) {
+        const i = row + x * 4;
+        if (data[i + 3] > 16 && (data[i] < 245 || data[i + 1] < 245 || data[i + 2] < 245)) return false;
+      }
+      return true;
+    };
+    let last = h - 1;
+    while (last > 0 && isBlankRow(last)) last--;
+    const pad = 16;
+    const newH = Math.min(h, last + 1 + pad);
+    if (h - newH < 24) return canvas;
+    const out = document.createElement('canvas');
+    out.width = w;
+    out.height = Math.max(1, newH);
+    out.getContext('2d').drawImage(canvas, 0, 0);
+    return out;
+  } catch {
+    return canvas;
+  }
+}
+
+/* =========================================================
+   Overlay bubbles (editor)
+   ========================================================= */
+
+const supportsPlainText = (() => {
+  try {
+    const d = document.createElement('div');
+    d.contentEditable = 'plaintext-only';
+    return d.contentEditable === 'plaintext-only';
+  } catch {
+    return false;
+  }
+})();
+
+function positionBubble(page, r, el) {
+  el.style.left = (r.box.x / page.width * 100) + '%';
+  el.style.top = (r.box.y / page.height * 100) + '%';
+  el.style.width = (r.box.w / page.width * 100) + '%';
+  el.style.height = (r.box.h / page.height * 100) + '%';
+  el.style.transform = Number(r.rot) ? `rotate(${Number(r.rot)}deg)` : '';
+  el.style.transformOrigin = 'center';
+}
+
+function applyFontSize(page, region, el) {
+  const overlayW = els.overlay.clientWidth;
+  if (!overlayW) return;
+  const scale = overlayW / page.width;
+  const text = region.translation.trim() || 'A';
+  const lay = layoutText(mctx, text, region, state.lang);
+  const area = lay.area;
+  const t = el.querySelector('.bubble-edit');
+  if (!t) return;
+  const fsize = lay.fontSize;
+  const angle = regionTextAngle(region);
+  const off = regionTextOffset(region);
+  const wrap = el.querySelector('.bubble-text');
+  if (wrap) {
+    // Tilted text gets the whole bubble as its box, so its corners are not cut.
+    const wb = angle ? { x: region.box.x, y: region.box.y, w: region.box.w, h: region.box.h } : area;
+    // Keep the editable text inside the fitted area, clipped to the bubble outline.
+    wrap.style.inset = 'auto';
+    wrap.style.left = ((wb.x + off.dx - region.box.x) / region.box.w * 100) + '%';
+    wrap.style.top = ((wb.y + off.dy - region.box.y) / region.box.h * 100) + '%';
+    wrap.style.width = (wb.w / region.box.w * 100) + '%';
+    wrap.style.height = (wb.h / region.box.h * 100) + '%';
+    const poly = regionShape(region);
+    const [ccx, ccy] = polyCenter(poly);
+    const pts = poly.map(([x, y]) => {
+      const gx = ccx + (x - ccx) * 1.02;
+      const gy = ccy + (y - ccy) * 1.02;
+      return `${(((gx - wb.x) / wb.w) * 100).toFixed(2)}% ${(((gy - wb.y) / wb.h) * 100).toFixed(2)}%`;
+    });
+    wrap.style.clipPath = `polygon(${pts.join(', ')})`;
+    // Same wrap width as the canvas fitting, so the preview lines match the export.
+    t.style.width = angle ? (area.w * scale) + 'px' : ((lay.fitW || area.w) * scale) + 'px';
+  }
+  t.style.fontSize = (fsize * scale) + 'px';
+  t.style.transform = textTransform(region);
+  t.style.transformOrigin = 'center';
+  t.style.overflow = 'visible';
+  t.style.lineHeight = String(LINE_H);
+  // Same top room as the canvas draw, so Thai top vowels/tones are not clipped.
+  t.style.boxSizing = 'border-box';
+  t.style.paddingTop = ((lay.topPad || fsize * TOP_MARK) * scale) + 'px';
+  const align = region.align === 'left' || region.align === 'right' ? region.align : 'center';
+  const st = lay.parts[0] ? lay.parts[0].style : partStyleFor(region, null);
+  t.style.fontFamily = fontStackFor(st);
+  t.style.fontWeight = st.bold === false ? '500' : '700';
+  t.style.fontStyle = st.italic ? 'italic' : 'normal';
+  t.style.textAlign = align;
+  const c = strokeColorFor(st);
+  const gc = glowColorFor(st);
+  const g = Math.max(1.2, fsize * scale * 0.16);
+  const multi = lay.parts.length > 1 || lay.parts.some((p) => p.runs && p.runs.length > 1);
+  if (multi) {
+    // Mixed styles in one bubble: each part is its own block, and letters with
+    // their own inline style are spans inside that block.
+    const key = partsKey(region.parts);
+    let segs = [...t.querySelectorAll('.bseg')];
+    const runsOf = (p) => (p.runs && p.runs.length ? p.runs : [{ text: p.text, fontSize: p.fontSize, style: p.style }]);
+    if (t.dataset.parts !== key || segs.length !== lay.parts.length) {
+      t.textContent = '';
+      t.dataset.parts = key;
+      lay.parts.forEach((p) => {
+        const seg = document.createElement('div');
+        seg.className = 'bseg';
+        seg.style.textAlign = align;
+        seg.style.lineHeight = String(LINE_H);
+        const runs = runsOf(p);
+        if (runs.length > 1) {
+          runs.forEach((run, ri) => {
+            if (!run.text) return;
+            const span = document.createElement('span');
+            span.className = 'brun';
+            span.dataset.ri = String(ri);
+            span.textContent = run.text;
+            stylePartNode(span, run.style, scale, run.fontSize);
+            seg.append(span);
+          });
+        } else {
+          seg.textContent = p.text;
+          stylePartNode(seg, runs[0].style, scale, runs[0].fontSize);
+        }
+        t.append(seg);
+      });
+      segs = [...t.querySelectorAll('.bseg')];
+    }
+    lay.parts.forEach((p, i) => {
+      const seg = segs[i];
+      if (!seg) return;
+      const runs = runsOf(p);
+      if (runs.length > 1) {
+        const spans = [...seg.querySelectorAll('.brun')];
+        if (spans.length !== runs.length) return;
+        runs.forEach((run, ri) => stylePartNode(spans[ri], run.style, scale, run.fontSize));
+      } else {
+        stylePartNode(seg, runs[0].style, scale, runs[0].fontSize);
+      }
+    });
+    // Only the parts and runs carry colour, gradient, outline and glow.
+    t.style.color = '';
+    t.style.webkitTextFillColor = '';
+    t.style.backgroundImage = '';
+    t.style.webkitBackgroundClip = '';
+    t.style.backgroundClip = '';
+    t.style.textShadow = 'none';
+    t.style.filter = '';
+    return;
+  }
+  // Back to one plain block: drop any styled blocks left in the DOM.
+  if (t.querySelector('.bseg')) {
+    t.textContent = region.translation;
+    delete t.dataset.parts;
+    t.contentEditable = supportsPlainText ? 'plaintext-only' : 'true';
+  }
+  // Gradient lettering in the editor: background clipped to the glyphs, and the
+  // outline/glow come from drop-shadow filters so they sit behind the gradient.
+  const c2 = region.translation.trim() ? color2For(st) : null;
+  if (c2) {
+    t.style.color = 'transparent';
+    t.style.webkitTextFillColor = 'transparent';
+    t.style.backgroundImage = `linear-gradient(${gradientAngleOf(st) + 90}deg, ${st.color} 0%, ${c2} 100%)`;
+    t.style.webkitBackgroundClip = 'text';
+    t.style.backgroundClip = 'text';
+    t.style.textShadow = 'none';
+    const filters = [];
+    if (state.style.outline || st.outlineColor) filters.push(`drop-shadow(0 0 ${Math.max(0.5, fsize * scale * 0.05).toFixed(2)}px ${c})`);
+    if (st.glow) filters.push(`drop-shadow(0 0 ${g.toFixed(2)}px ${gc})`, `drop-shadow(0 0 ${(g * 1.8).toFixed(2)}px ${gc})`);
+    t.style.filter = filters.join(' ');
+  } else {
+    t.style.color = st.color;
+    t.style.webkitTextFillColor = '';
+    t.style.backgroundImage = '';
+    t.style.webkitBackgroundClip = '';
+    t.style.backgroundClip = '';
+    t.style.filter = '';
+    const shadows = [];
+    if (state.style.outline || st.outlineColor) {
+      const d = Math.max(0.6, fsize * scale * 0.07);
+      [[-d, 0], [d, 0], [0, -d], [0, d], [-d, -d], [d, d], [-d, d], [d, -d]]
+        .forEach(([x, y]) => shadows.push(`${x.toFixed(2)}px ${y.toFixed(2)}px 0 ${c}`));
+    }
+    if (st.glow) {
+      shadows.push(`0 0 ${g.toFixed(2)}px ${gc}`, `0 0 ${(g * 1.8).toFixed(2)}px ${gc}`, `0 0 ${(g * 3.2).toFixed(2)}px ${hexToRgba(gc, 0.5)}`);
+    }
+    t.style.textShadow = shadows.length ? shadows.join(', ') : 'none';
+  }
+}
+
+function applyOverlayFonts(page) {
+  if (!page) return;
+  const map = new Map(page.regions.map((r) => [r.id, r]));
+  els.overlay.querySelectorAll('.bubble').forEach((el) => {
+    const r = map.get(el.dataset.id);
+    if (r) applyFontSize(page, r, el);
+  });
+}
+
+function startPointer(e, page, region, el, mode) {
+  if (e.button !== undefined && e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const rect = els.overlay.getBoundingClientRect();
+  if (!rect.width) return;
+  const sx = page.width / rect.width;
+  const sy = page.height / rect.height;
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const b0 = { ...region.box };
+  // Pivot (box centre on screen) and start angle for the rotate handle.
+  const pivX = rect.left + ((b0.x + b0.w / 2) / page.width) * rect.width;
+  const pivY = rect.top + ((b0.y + b0.h / 2) / page.height) * rect.height;
+  const startAng = Math.atan2(e.clientY - pivY, e.clientX - pivX);
+  const rot0 = Number(region.rot) || 0;
+
+  const onMove = (ev) => {
+    const dx = (ev.clientX - startX) * sx;
+    const dy = (ev.clientY - startY) * sy;
+    if (mode === 'rotate') {
+      const ang = Math.atan2(ev.clientY - pivY, ev.clientX - pivX);
+      let deg = Math.round(rot0 + ((ang - startAng) * 180) / Math.PI);
+      if (deg > 180) deg -= 360;
+      if (deg < -180) deg += 360;
+      region.rot = deg;
+      positionBubble(page, region, el);
+      drawBase(page);
+      updateBubbleTools(page);
+      return;
+    }
+    if (mode === 'move') {
+      // Allow the bubble to be dragged past the page edge so it can cross
+      // into a neighbouring page (migration happens on release).
+      region.box.x = clamp(b0.x + dx, -b0.w + 14, page.width - 14);
+      region.box.y = clamp(b0.y + dy, -b0.h + 14, page.height + b0.h);
+    } else {
+      // Resize from the dragged corner: 'resize-nw' / 'ne' / 'sw' / 'se'.
+      const corner = mode.slice(-2);
+      const west = corner[1] === 'w';
+      const north = corner[0] === 'n';
+      const w = clamp(b0.w + (west ? -dx : dx), 14, page.width * 2);
+      const h = clamp(b0.h + (north ? -dy : dy), 14, page.height * 2);
+      region.box.w = w;
+      region.box.h = h;
+      if (west) region.box.x = b0.x + (b0.w - w);
+      if (north) region.box.y = b0.y + (b0.h - h);
+    }
+    if (!region.moved && (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5)) {
+      // The old spot is NOT cleaned: it goes back to the original artwork, so a
+      // wrong clean is never left behind when a bubble is moved away.
+      region.ghosts = null;
+      region.moved = true;
+      drawBase(page);
+    }
+    positionBubble(page, region, el);
+    applyFontSize(page, region, el);
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    if (mode === 'rotate') { drawBase(page); return; }
+    if (!region.moved) return;
+    // Only drags (moves) can carry a bubble to another page; resizing stays on
+    // its own page so the bubble can span the seam.
+    const migrated = (mode === 'move') ? migrateRegion(page, region) : false;
+    if (migrated) {
+      const np = state.pages.find((p) => p.regions.some((r) => r.id === region.id));
+      if (np) state.currentId = np.id;
+      state.selectedId = region.id;
+      renderAll();
+    } else {
+      drawBase(page);
+    }
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
+function cumulativePageHeight(idx) {
+  let h = 0;
+  for (let i = 0; i < idx; i++) h += state.pages[i].height;
+  return h;
+}
+
+// If a dragged bubble's centre has crossed into another page, move the region
+// to that page and convert its coordinates. Returns true when moved.
+function migrateRegion(page, region) {
+  const idx = state.pages.indexOf(page);
+  if (idx < 0) return false;
+  const sumBefore = cumulativePageHeight(idx);
+  const cy = region.box.y + region.box.h / 2;
+  const cY = sumBefore + cy;
+  let targetIdx = idx;
+  let acc = 0;
+  for (let i = 0; i < state.pages.length; i++) {
+    const h = state.pages[i].height;
+    if (cY >= acc && cY < acc + h) { targetIdx = i; break; }
+    if (i === state.pages.length - 1) targetIdx = i;
+    acc += h;
+  }
+  if (targetIdx === idx) return false;
+  const targetPage = state.pages[targetIdx];
+  if (targetPage.width !== page.width || targetPage.height !== page.height) return false;
+  const sumBeforeTarget = cumulativePageHeight(targetIdx);
+  const newTop = cY - sumBeforeTarget - region.box.h / 2;
+  region.box.x = clamp(region.box.x, 0, Math.max(0, targetPage.width - region.box.w));
+  region.box.y = newTop;
+  // Keep the remembered old spots in the new page's coordinates.
+  const geomShift = sumBefore - sumBeforeTarget;
+  if (Array.isArray(region.ghosts)) region.ghosts = region.ghosts.map((g) => shiftGhost(g, geomShift));
+  page.regions = page.regions.filter((r) => r.id !== region.id);
+  targetPage.regions.push(region);
+  return true;
+}
+
+function buildBubble(page, region) {
+  const el = document.createElement('div');
+  el.className = 'bubble' + (region.id === state.selectedId ? ' sel' : '');
+  el.dataset.id = region.id;
+  el.addEventListener('pointerdown', () => { selectBubble(region.id); });
+  positionBubble(page, region, el);
+
+  const bar = document.createElement('div');
+  bar.className = 'bubble-bar';
+  bar.title = 'ลากเพื่อย้ายกล่อง';
+  bar.textContent = '⠿ ย้าย';
+
+  // Rotate handle at the middle-right edge, next to the move bar above.
+  const rot = document.createElement('div');
+  rot.className = 'bubble-rot';
+  rot.title = 'ลากเพื่อหมุนบับเบิล';
+  rot.textContent = '⟳ หมุน';
+
+  const del = document.createElement('button');
+  del.type = 'button';
+  del.className = 'bubble-del';
+  del.title = 'ลบกล่องนี้ (คืนข้อความเดิม)';
+  del.textContent = '×';
+
+  const wrap = document.createElement('div');
+  wrap.className = 'bubble-text';
+  const text = document.createElement('div');
+  text.className = 'bubble-edit';
+  text.contentEditable = region.parts && region.parts.length
+    ? 'true'
+    : (supportsPlainText ? 'plaintext-only' : 'true');
+  text.spellcheck = false;
+  text.setAttribute('role', 'textbox');
+  text.setAttribute('aria-multiline', 'true');
+  text.setAttribute('aria-label', 'ข้อความแปล');
+  text.textContent = region.translation || '';
+  text.style.color = region.color;
+  wrap.append(text);
+  if (region.image) {
+    const img = new Image();
+    img.className = 'bubble-img';
+    img.src = region.image;
+    img.alt = '';
+    img.draggable = false;
+    img.style.transform = textTransform(region);
+    text.hidden = true;
+    wrap.append(img);
+  }
+  text.style.transform = textTransform(region);
+
+  // Resize handles on all four corners.
+  const handles = ['nw', 'ne', 'sw', 'se'].map((c) => {
+    const h = document.createElement('div');
+    h.className = 'bubble-handle h-' + c;
+    h.title = 'ลากเพื่อขยายกล่อง';
+    h.addEventListener('pointerdown', (e) => startPointer(e, page, region, el, 'resize-' + c));
+    return h;
+  });
+
+  el.append(bar, del, wrap, rot, ...handles);
+
+  text.addEventListener('paste', (e) => {
+    e.preventDefault();
+    const plain = (e.clipboardData || window.clipboardData)?.getData('text/plain') || '';
+    if (supportsPlainText) {
+      document.execCommand('insertText', false, plain.replace(/\r?\n/g, ' '));
+    } else {
+      document.execCommand('insertText', false, plain.replace(/\r?\n/g, ' '));
+    }
+  });
+
+  text.addEventListener('input', () => {
+    lastSel = null;
+    let value;
+    if (region.parts && region.parts.length && text.querySelector('.bseg')) {
+      // Mixed-style bubble: read each styled block (with its inline runs) back.
+      const segs = [...text.querySelectorAll('.bseg')];
+      region.parts.forEach((p, i) => {
+        const seg = segs[i];
+        if (seg) setPartRuns(p, readSegRuns(seg, p));
+      });
+      region.parts = region.parts.filter((p) => p.text || (p.runs && p.runs.length));
+      if (!region.parts.length) region.parts = null;
+      value = (region.parts || []).map((p) => p.text).filter(Boolean).join('\n');
+      text.dataset.parts = partsKey(region.parts);
+    } else {
+      value = text.innerText.replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\s+$/, '');
+      if (Array.isArray(region.parts) && region.parts.length) {
+        if (region.parts.length === 1 && !region.parts[0].runs) region.parts[0].text = value.trim();
+        else region.parts = null;
+      }
+    }
+    region.translation = value;
+    applyFontSize(page, region, el);
+    drawBase(page);
+    const item = els.bubbleList.querySelector(`.bl-item[data-id="${region.id}"] .bl-text-input`);
+    if (item && item.value !== value) item.value = value;
+    syncEditorMeta(page);
+    toggleButtons();
+  });
+
+  text.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      text.blur();
+    } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      text.blur();
+    } else if (e.key === 'Enter' && region.parts && region.parts.length) {
+      // Keep Enter inside the current styled block as a plain line break.
+      e.preventDefault();
+      document.execCommand('insertLineBreak');
+    }
+  });
+
+  del.addEventListener('click', (e) => {
+    e.stopPropagation();
+    removeRegion(page, region);
+  });
+
+  text.addEventListener('focus', () => selectBubble(region.id));
+
+  bar.addEventListener('pointerdown', (e) => startPointer(e, page, region, el, 'move'));
+  rot.addEventListener('pointerdown', (e) => startPointer(e, page, region, el, 'rotate'));
+
+  el.addEventListener('pointerdown', (e) => {
+    if (e.target === text || wrap.contains(e.target) || e.target === del || e.target === bar || e.target === rot || handles.includes(e.target)) return;
+    startPointer(e, page, region, el, 'move');
+  });
+
+  return el;
+}
+
+function stopPickColor() {
+  state.pickColor = false;
+  if (els.pickColorBtn) els.pickColorBtn.classList.remove('active');
+  if (els.overlay) els.overlay.classList.remove('picking');
+  if (els.stage) els.stage.querySelectorAll('.overlay.picking').forEach((o) => o.classList.remove('picking'));
+}
+
+/* Manual clean: the user drags boxes on the artwork to remove text the AI
+   did not catch. Boxes are saved on the page and cleaned on edit and export. */
+function setCleanMode(on) {
+  if (on) {
+    const page = currentPage();
+    if (!page) return;
+    if (state.pickColor) stopPickColor();
+    if (state.pickTextMode) stopPickTextMode();
+    state.cleanMode = true;
+    if (els.cleanToolBtn) els.cleanToolBtn.classList.add('active');
+    if (els.cleanBubbleBtn) els.cleanBubbleBtn.classList.add('active');
+    if (els.overlay) els.overlay.classList.add('cleaning');
+    renderOverlays(page);
+    toast('ลากกรอบบนรูปเพื่อคลีนข้อความที่ยังเหลืออยู่ · กดปุ่มอีกครั้งหรือ Esc เพื่อออก');
+  } else {
+    stopCleanMode();
+  }
+}
+
+function stopCleanMode() {
+  stopPickTextMode();
+  if (!state.cleanMode) return;
+  state.cleanMode = false;
+  if (els.cleanToolBtn) els.cleanToolBtn.classList.remove('active');
+  if (els.cleanBubbleBtn) els.cleanBubbleBtn.classList.remove('active');
+  for (const v of pageViews.values()) v.overlay.classList.remove('cleaning');
+  const page = currentPage();
+  if (page) renderOverlays(page);
+}
+
+function startCleanDrag(e, page, overlay) {
+  if (e.button !== undefined && e.button !== 0) return;
+  if (e.target && e.target.closest && e.target.closest('.clean-box')) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const startRect = overlay.getBoundingClientRect();
+  if (!startRect.width || !startRect.height) return;
+  const toPage = (ev) => {
+    const rect = overlay.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return {
+      x: clamp((ev.clientX - rect.left) / rect.width * page.width, 0, page.width),
+      y: clamp((ev.clientY - rect.top) / rect.height * page.height, 0, page.height),
+    };
+  };
+  const start = toPage(e);
+  if (!start) return;
+  let last = start;
+  const box = document.createElement('div');
+  box.className = 'clean-drag';
+  overlay.append(box);
+  const paint = () => {
+    const x = Math.min(start.x, last.x);
+    const y = Math.min(start.y, last.y);
+    const w = Math.abs(last.x - start.x);
+    const h = Math.abs(last.y - start.y);
+    box.style.left = (x / page.width * 100) + '%';
+    box.style.top = (y / page.height * 100) + '%';
+    box.style.width = (w / page.width * 100) + '%';
+    box.style.height = (h / page.height * 100) + '%';
+  };
+  paint();
+  const onMove = (ev) => {
+    const p = toPage(ev);
+    if (!p) return;
+    last = p;
+    paint();
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    box.remove();
+    const x = Math.min(start.x, last.x);
+    const y = Math.min(start.y, last.y);
+    const w = Math.abs(last.x - start.x);
+    const h = Math.abs(last.y - start.y);
+    if (w < 6 || h < 6) return;
+    if (!Array.isArray(page.cleans)) page.cleans = [];
+    page.cleans.push({ id: uid(), box: { x, y, w, h } });
+    drawBase(page);
+    renderOverlays(page);
+    syncEditorMeta(page);
+    toggleButtons();
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
+/* Create a bubble from a drawn box: the AI reads the text in that part of the
+   artwork and translates it, so text the page translator missed still gets a
+   bubble. */
+function setPickTextMode(on) {
+  if (on) {
+    const page = currentPage();
+    if (!page || page.status === 'translating') return;
+    if (state.pickColor) stopPickColor();
+    if (state.cleanMode) { state.cleanMode = false; els.cleanToolBtn?.classList.remove('active'); els.cleanBubbleBtn?.classList.remove('active'); for (const v of pageViews.values()) v.overlay.classList.remove('cleaning'); }
+    state.pickTextMode = true;
+    if (els.pickTextBtn) els.pickTextBtn.classList.add('active');
+    if (els.overlay) els.overlay.classList.add('textpicking');
+    renderOverlays(page);
+    toast('ลากกรอบรอบข้อความบนรูปที่ AI จับไม่ครบ ระบบจะอ่านข้อความและแปลให้');
+  } else {
+    stopPickTextMode();
+  }
+}
+
+function stopPickTextMode() {
+  if (!state.pickTextMode) return;
+  state.pickTextMode = false;
+  if (els.pickTextBtn) els.pickTextBtn.classList.remove('active');
+  for (const v of pageViews.values()) v.overlay.classList.remove('textpicking');
+  const page = currentPage();
+  if (page) renderOverlays(page);
+}
+
+// The crop sent to the AI for one drawn box, in page coordinates.
+function cropRectFor(page, box) {
+  const x = clamp(Math.round(box.x), 0, page.width - 1);
+  const y = clamp(Math.round(box.y), 0, page.height - 1);
+  const w = Math.max(1, Math.min(Math.round(box.w), page.width - x));
+  const h = Math.max(1, Math.min(Math.round(box.h), page.height - y));
+  // Add some surrounding art so the model can read the text in context.
+  const pad = Math.round(Math.min(w, h) * 0.2) + 10;
+  const sx = Math.max(0, x - pad);
+  const sy = Math.max(0, y - pad);
+  const sw = Math.min(page.width - sx, x - sx + w + pad);
+  const sh = Math.min(page.height - sy, y - sy + h + pad);
+  return { x: sx, y: sy, w: sw, h: sh };
+}
+
+function cropBoxDataUrl(page, box) {
+  const { x: sx, y: sy, w: sw, h: sh } = cropRectFor(page, box);
+  const scale = Math.min(3, Math.max(1, 1200 / Math.max(sw, sh)));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(sw * scale));
+  c.height = Math.max(1, Math.round(sh * scale));
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(page.img, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.92);
+}
+
+async function translatePickedBox(page, box) {
+  if (!state.config?.configured) {
+    els.setupBanner.hidden = false;
+    toast('ยังไม่ได้ตั้งค่า API key — ดูวิธีตั้งค่าด้านบน', true);
+    return;
+  }
+  toast('กำลังอ่านข้อความและแปล...');
+  let data = null;
+  try {
+    const res = await fetch('/api/translate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        image: cropBoxDataUrl(page, box),
+        targetLang: state.lang,
+        preset: state.style.preset,
+        memory: memoryForLang(state.lang),
+      }),
+    });
+    try { data = await res.json(); } catch {}
+    if (!res.ok) throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
+  } catch (err) {
+    toast(err?.message || 'อ่านข้อความไม่สำเร็จ', true);
+    return;
+  }
+  const added = mergeTerms(data?.terms, state.lang);
+  if (added) { renderMemory(); renderGlossary(); }
+  const list = (data?.regions || []).filter((r) => String(r.translation || '').trim());
+  let best = null;
+  for (const raw of list) {
+    const area = Math.abs((raw.box[2] - raw.box[0]) * (raw.box[3] - raw.box[1]));
+    if (!best || area > best.area) best = { raw, area };
+  }
+  if (!best) {
+    toast('AI อ่านข้อความในกรอบนี้ไม่พบ ลองลากกรอบให้ชิดข้อความมากขึ้น', true);
+    return;
+  }
+  const raw = best.raw;
+  // Map the outline the AI found back into page coordinates (the crop has
+  // padding around the drawn box), so clean/inpaint follows the text itself.
+  const cr = cropRectFor(page, box);
+  const num2 = (v) => (Number.isFinite(+v) ? +v : 0);
+  let shape = null;
+  if (Array.isArray(raw.shape) && raw.shape.length >= 3) {
+    const pts = raw.shape
+      .filter((p) => Array.isArray(p) && p.length >= 2)
+      .map((p) => [cr.x + clamp(num2(p[0]), 0, NORM) / NORM * cr.w, cr.y + clamp(num2(p[1]), 0, NORM) / NORM * cr.h]);
+    if (pts.length >= 3) {
+      const xs = pts.map((p) => p[0]);
+      const ys = pts.map((p) => p[1]);
+      const scx = (Math.min(...xs) + Math.max(...xs)) / 2;
+      const scy = (Math.min(...ys) + Math.max(...ys)) / 2;
+      // Only trust the outline when it actually sits in the drawn box.
+      if (scx >= box.x - box.w * 0.2 && scx <= box.x + box.w * 1.2 && scy >= box.y - box.h * 0.2 && scy <= box.y + box.h * 1.2) shape = pts;
+    }
+  }
+  // Same steps as the first page translation: sample the bubble fill from the
+  // outline; a non-uniform area means the text sits on artwork and is inpainted.
+  const sampled = shape ? autoBg(page, box, shape) : autoBg(page, box);
+  let fill = sampled ? sampled.hex : parseHex(raw.bg);
+  if (!fill) fill = '#ffffff';
+  const artBg = Boolean(sampled && !sampled.uniform);
+  if (state.style.boxTouched) fill = state.style.boxColor;
+  const color = state.style.colorTouched ? state.style.textColor : (parseHex(raw.color) || (luminance(fill) < 0.45 ? '#ffffff' : '#141414'));
+  const pickedColor2 = state.style.colorTouched ? null : parseHex(raw.color2);
+  const pickedAngle = Number.isFinite(+raw.gradientAngle) ? clamp(Math.round(+raw.gradientAngle), 0, 359) : 90;
+  const pickedFont = FONT_STACKS[raw.font] ? raw.font : 'sans';
+  let pickedParts = normalizeParts(raw.parts, {
+    color,
+    color2: pickedColor2,
+    gradientAngle: pickedAngle,
+    font: pickedFont,
+    bold: raw.bold !== false,
+    italic: Boolean(raw.italic),
+  });
+  if (pickedParts && state.style.colorTouched) pickedParts = pickedParts.map((p) => ({ ...p, color, color2: null }));
+  if (pickedParts) pickedParts = pickedParts.map((p) => ({ ...p, size: clamp(Number(p.size) || 1, 1, 1.8) }));
+  const region = {
+    id: uid(),
+    box: { ...box },
+    shape,
+    shapeFrac: shape ? shapeFractions(shape, box) : null,
+    shapeStyle: 'auto',
+    place: 'auto',
+    original: String(raw.original || '').trim(),
+    translation: String(raw.translation || '').trim(),
+    kind: ['speech', 'thought', 'narration', 'sfx', 'sign'].includes(raw.kind) ? raw.kind : 'speech',
+    fill,
+    color,
+    color2: pickedColor2,
+    gradientAngle: pickedAngle,
+    bold: raw.bold !== false,
+    italic: Boolean(raw.italic),
+    align: ['left', 'center', 'right'].includes(raw.align) ? raw.align : 'center',
+    font: pickedFont,
+    fontPick: '',
+    fontSize: null,
+    outlineColor: parseHex(raw.outline),
+    glowColor: parseHex(raw.glowColor),
+    glow: Boolean(raw.glow),
+    parts: pickedParts,
+    angle: regionTextAngle(raw),
+    size: clamp(Number(raw.size) || 1, 1, 1.8),
+    offset: Array.isArray(raw.offset) && raw.offset.length >= 2
+      ? [clamp(Math.round(Number(raw.offset[0]) || 500), 0, 1000), clamp(Math.round(Number(raw.offset[1]) || 500), 0, 1000)]
+      : [500, 500],
+    artBg,
+    moved: false,
+    visible: true,
+    rot: 0,
+    skewX: 0,
+    skewY: 0,
+    image: null,
+    _img: null,
+    opacity: null,
+  };
+  page.regions.push(region);
+  drawBase(page);
+  renderOverlays(page);
+  syncEditorMeta(page);
+  renderBubbleList(page);
+  selectBubble(region.id);
+  toast('สร้างบับเบิลและแปลข้อความแล้ว · คลิกในกล่องเพื่อแก้ข้อความต่อได้');
+}
+
+function startPickTextDrag(e, page, overlay) {
+  if (e.button !== undefined && e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (!overlay.getBoundingClientRect().width) return;
+  const toPage = (ev) => {
+    const rect = overlay.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return {
+      x: clamp((ev.clientX - rect.left) / rect.width * page.width, 0, page.width),
+      y: clamp((ev.clientY - rect.top) / rect.height * page.height, 0, page.height),
+    };
+  };
+  const start = toPage(e);
+  if (!start) return;
+  let last = start;
+  const box = document.createElement('div');
+  box.className = 'clean-drag';
+  overlay.append(box);
+  const paint = () => {
+    const x = Math.min(start.x, last.x);
+    const y = Math.min(start.y, last.y);
+    const w = Math.abs(last.x - start.x);
+    const h = Math.abs(last.y - start.y);
+    box.style.left = (x / page.width * 100) + '%';
+    box.style.top = (y / page.height * 100) + '%';
+    box.style.width = (w / page.width * 100) + '%';
+    box.style.height = (h / page.height * 100) + '%';
+  };
+  paint();
+  const onMove = (ev) => {
+    const p = toPage(ev);
+    if (!p) return;
+    last = p;
+    paint();
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    box.remove();
+    const x = Math.min(start.x, last.x);
+    const y = Math.min(start.y, last.y);
+    const w = Math.abs(last.x - start.x);
+    const h = Math.abs(last.y - start.y);
+    if (w < 8 || h < 8) return;
+    stopPickTextMode();
+    translatePickedBox(page, { x, y, w, h });
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
+// Eyedropper: click the artwork of the open page to use that colour for the box.
+function onOverlayClick(e) {
+  if (!state.pickColor) return;
+  const page = currentPage();
+  const r = page ? selectedRegion(page) : null;
+  if (!page || !r) return stopPickColor();
+  e.preventDefault();
+  e.stopPropagation();
+  const rect = e.currentTarget.getBoundingClientRect();
+  if (!rect.width || !rect.height) return stopPickColor();
+  const px = clamp(Math.round((e.clientX - rect.left) / rect.width * page.width), 0, page.width - 1);
+  const py = clamp(Math.round((e.clientY - rect.top) / rect.height * page.height), 0, page.height - 1);
+  const d = getSrcCanvas(page).getContext('2d', { willReadFrequently: true }).getImageData(px, py, 1, 1).data;
+  r.fill = rgbToHex(d[0], d[1], d[2]);
+  stopPickColor();
+  drawBase(page);
+  toast('ใช้สี ' + r.fill + ' เป็นพื้นหลังกล่องแล้ว');
+}
+
+function renderOverlays(page) {
+  els.overlay.innerHTML = '';
+  if (state.showOriginal) return;
+  for (const r of page.regions) {
+    if (!r.visible) continue;
+    els.overlay.append(buildBubble(page, r));
+  }
+  applyOverlayFonts(page);
+  // Manual clean boxes: shown only while the clean tool is on, so the user
+  // sees what was cleaned and can remove a box.
+  if (state.cleanMode && Array.isArray(page.cleans)) {
+    for (const c of page.cleans) {
+      const box = document.createElement('div');
+      box.className = 'clean-box';
+      box.style.left = (c.box.x / page.width * 100) + '%';
+      box.style.top = (c.box.y / page.height * 100) + '%';
+      box.style.width = (c.box.w / page.width * 100) + '%';
+      box.style.height = (c.box.h / page.height * 100) + '%';
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'clean-del';
+      del.textContent = '×';
+      del.title = 'ลบกรอบคลีนนี้ (คืนรูปเดิม)';
+      del.addEventListener('click', (e) => {
+        e.stopPropagation();
+        page.cleans = page.cleans.filter((x) => x.id !== c.id);
+        drawBase(page);
+        renderOverlays(page);
+        syncEditorMeta(page);
+        toggleButtons();
+      });
+      box.append(del);
+      els.overlay.append(box);
+    }
+  }
+}
+
+function removeRegion(page, region) {
+  page.regions = page.regions.filter((r) => r.id !== region.id);
+  if (state.selectedId === region.id) state.selectedId = null;
+  drawBase(page);
+  renderOverlays(page);
+  renderBubbleList(page);
+  syncEditorMeta(page);
+  toggleButtons();
+}
+
+function selectBubble(id, focusText = false) {
+  // Make sure the page that owns this bubble is the active page, so the side
+  // panel (which reflects the current page) jumps to the right bubble.
+  const ownerPage = state.pages.find((p) => Array.isArray(p.regions) && p.regions.some((r) => r.id === id));
+  if (ownerPage && state.currentId !== ownerPage.id) {
+    selectPage(ownerPage.id, false);
+  }
+  const page = currentPage();
+  if (!page) return;
+  if (state.pickColor) stopPickColor();
+  if (state.cleanMode) stopCleanMode();
+  if (state.pickTextMode) stopPickTextMode();
+  state.selectedId = id;
+  lastSel = null;
+  els.overlay.querySelectorAll('.bubble').forEach((b) => b.classList.toggle('sel', b.dataset.id === id));
+  els.bubbleList.querySelectorAll('.bl-item').forEach((b) => b.classList.toggle('active', b.dataset.id === id));
+  // Jump the side panel list to the chosen bubble immediately.
+  const listItem = els.bubbleList.querySelector(`.bl-item[data-id="${id}"]`);
+  if (listItem) listItem.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  const picked = page.regions.find((r) => r.id === id);
+  if (picked) {
+    els.styleTextColor.value = picked.color;
+    els.styleTextHex.textContent = picked.color.toUpperCase();
+    els.styleBoxColor.value = picked.fill;
+    els.styleBoxHex.textContent = picked.fill.toUpperCase();
+    const fv = clamp(Number(picked.fontSize) || state.style.fontSize || 14, 8, 36);
+    els.styleFont.value = String(fv);
+    els.styleFontVal.textContent = fv + 'px';
+    const ov = clamp(Number(picked.opacity != null ? picked.opacity : state.style.opacity) || 0, 0, 100);
+    els.styleOpacity.value = String(ov);
+    els.styleOpacityVal.textContent = ov + '%';
+  }
+  updateBubbleTools(page);
+  // Show the bubble list tab when a bubble is picked from the page.
+  if (state.activeTab !== 'boxes') setTab('boxes');
+  if (!focusText) return;
+  const el = els.overlay.querySelector(`.bubble[data-id="${id}"]`);
+  if (!el) return;
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+  const t = el.querySelector('.bubble-edit');
+  if (t) t.focus();
+}
+
+/* =========================================================
+   UI rendering
+   ========================================================= */
+
+function syncEditorMeta(page) {
+  if (!page || page.id !== state.currentId) return;
+  const project = currentProject();
+  const chapter = currentChapter();
+  els.chapterTitle.textContent = [project?.name, chapter?.name].filter(Boolean).join(' › ') + ' · ' + page.name;
+  els.chapterTitle.title = els.chapterTitle.textContent;
+  const label = statusText(page);
+  els.retranslateLabel.textContent = page.regions.length ? 'แปลหน้านี้ใหม่' : 'แปลเฉพาะหน้านี้';
+  els.retranslateBtn.title = label;
+  const busy = page.status === 'translating';
+  els.retranslateBtn.disabled = busy;
+  els.addBoxBtn.disabled = busy;
+  if (els.cleanToolBtn) els.cleanToolBtn.disabled = busy;
+  if (els.cleanBubbleBtn) els.cleanBubbleBtn.disabled = busy;
+  if (els.pickTextBtn) els.pickTextBtn.disabled = busy;
+  if (els.mergeNextBtn) {
+    const pidx = state.pages.indexOf(page);
+    els.mergeNextBtn.disabled = busy || pidx < 0 || pidx >= state.pages.length - 1;
+  }
+  const hasClean = (page.cleans || []).length > 0;
+  const canExport = !busy && (page.regions.some((r) => hasContent(r)) || hasClean);
+  const anyExportable = state.pages.some((p) => p.regions.some((r) => hasContent(r)) || (p.cleans || []).length > 0);
+  els.downloadPageBtn.disabled = !(canExport || anyExportable);
+  els.exportPngBtn.disabled = !canExport;
+  els.boxTabCount.textContent = String(page.regions.filter((r) => r.visible).length);
+  els.pageCount.textContent = String(state.pages.length);
+}
+
+function statusShort(page) {
+  if (page.status === 'translating') return page.progress || 'กำลังแปล...';
+  if (page.status === 'done') return `${page.regions.length} บับเบิ้ล`;
+  if (page.status === 'error') return 'ผิดพลาด';
+  return 'รอแปล';
+}
+
+function renderBubbleList(page) {
+  els.bubbleList.innerHTML = '';
+  if (!page) return;
+  const list = page.regions.filter((r) => r.visible);
+  if (!list.length) {
+    const e = document.createElement('div');
+    e.className = 'bl-empty';
+    e.textContent = page.status === 'translating'
+      ? 'กำลังแปล...'
+      : 'ยังไม่มีกล่องในหน้านี้ กด "แปลเฉพาะหน้านี้" หรือ "เพิ่มกล่อง"';
+    els.bubbleList.append(e);
+    updateBubbleTools(page);
+    return;
+  }
+  list.forEach((r, i) => {
+    const item = document.createElement('div');
+    item.className = 'bl-item' + (r.id === state.selectedId ? ' active' : '');
+    item.dataset.id = r.id;
+
+    const head = document.createElement('div');
+    head.className = 'bl-head';
+    const tag = document.createElement('span');
+    tag.className = 'bl-tag';
+    tag.textContent = `บับเบิ้ล #${i + 1}`;
+    const icons = document.createElement('span');
+    icons.className = 'bl-icons';
+    const locate = document.createElement('button');
+    locate.type = 'button';
+    locate.className = 'bl-icon-btn';
+    locate.title = 'ไปที่บับเบิ้ลนี้ในรูป';
+    locate.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v14a2 2 0 002 2h14"/><path d="M18 22V8a2 2 0 00-2-2H2"/></svg>';
+    locate.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selectBubble(r.id, true);
+    });
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'bl-icon-btn bl-del';
+    del.title = 'ลบกล่องนี้ (คืนข้อความเดิม)';
+    del.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      removeRegion(page, r);
+    });
+    icons.append(locate, del);
+    head.append(tag, icons);
+
+    const origField = document.createElement('label');
+    origField.className = 'bl-field';
+    origField.append('ข้อความต้นฉบับ:');
+    const origInput = document.createElement('textarea');
+    origInput.className = 'bl-orig-input';
+    origInput.rows = 2;
+    origInput.placeholder = 'ข้อความในภาพ';
+    origInput.value = r.original || '';
+    origInput.addEventListener('focus', () => selectBubble(r.id));
+    origInput.addEventListener('input', () => { r.original = origInput.value; });
+    origField.append(origInput);
+
+    const textField = document.createElement('label');
+    textField.className = 'bl-field';
+    textField.append('ข้อความแปล:');
+    const textInput = document.createElement('textarea');
+    textInput.className = 'bl-text-input';
+    textInput.rows = 2;
+    textInput.placeholder = 'ข้อความแปล';
+    textInput.value = r.translation || '';
+    textInput.addEventListener('focus', () => selectBubble(r.id));
+    textInput.addEventListener('input', () => {
+      // Keep the bubble on the page in sync with the sidebar text box.
+      lastSel = null;
+      r.translation = textInput.value;
+      // Editing the full text in the sidebar replaces the styled blocks with
+      // one plain block in the bubble style.
+      if (Array.isArray(r.parts) && r.parts.length) r.parts = null;
+      const el = els.overlay.querySelector(`.bubble[data-id="${r.id}"]`);
+      if (el) {
+        const t = el.querySelector('.bubble-edit');
+        if (t) {
+          delete t.dataset.parts;
+          t.textContent = textInput.value;
+          t.contentEditable = supportsPlainText ? 'plaintext-only' : 'true';
+          applyFontSize(page, r, el);
+        }
+        drawBase(page);
+      }
+      syncEditorMeta(page);
+      toggleButtons();
+    });
+    textField.append(textInput);
+
+    const placeField = document.createElement('label');
+    placeField.className = 'bl-field';
+    placeField.append('การวางคำแปล:');
+    const placeSel = document.createElement('select');
+    placeSel.className = 'bl-place';
+    [
+      ['auto', 'อัตโนมัติ (ลบข้อความเดิมในบอลลูน)'],
+      ['shape', 'ลบข้อความเดิมตามรูปบอลลูน'],
+      ['box', 'แผ่นทึบทับทั้งกล่อง'],
+      ['none', 'ไม่ทับ (คงภาพต้นฉบับ)'],
+    ].forEach(([v, label]) => {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = label;
+      placeSel.append(o);
+    });
+    placeSel.value = r.place || 'auto';
+    placeSel.addEventListener('focus', () => selectBubble(r.id));
+    placeSel.addEventListener('change', () => {
+      r.place = placeSel.value;
+      drawBase(page);
+    });
+    placeField.append(placeSel);
+
+    item.append(head, origField, textField, placeField);
+    item.addEventListener('click', (e) => {
+      if (e.target.closest('textarea, select, button')) return;
+      selectBubble(r.id, true);
+    });
+    els.bubbleList.append(item);
+  });
+  updateBubbleTools(page);
+}
+
+function selectedRegion(page) {
+  if (!page || !state.selectedId) return null;
+  return page.regions.find((r) => r.id === state.selectedId) || null;
+}
+
+function updateBubbleTools(page) {
+  const r = selectedRegion(page);
+  if (!r) {
+    els.bubbleTools.hidden = true;
+    const ov = clamp(Number(state.style.opacity) || 0, 0, 100);
+    els.styleOpacity.value = String(ov);
+    els.styleOpacityVal.textContent = ov + '%';
+    return;
+  }
+  els.bubbleTools.hidden = false;
+  const idx = page.regions.filter((x) => x.visible).indexOf(r);
+  els.btTitle.textContent = idx >= 0 ? `#${idx + 1}` : '';
+  if (els.bubbleShape) els.bubbleShape.value = r.shapeStyle || 'auto';
+  if (els.bubbleFont) els.bubbleFont.value = r.fontPick || '';
+  els.rotRange.value = String(Number(r.rot) || 0);
+  els.skewXRange.value = String(Number(r.skewX) || 0);
+  els.skewYRange.value = String(Number(r.skewY) || 0);
+  els.rotVal.textContent = `${Number(r.rot) || 0}°`;
+  els.skewXVal.textContent = `${Number(r.skewX) || 0}°`;
+  els.skewYVal.textContent = `${Number(r.skewY) || 0}°`;
+  if (els.angleRange) {
+    const angle = regionTextAngle(r);
+    const sizePct = Math.round(clamp(Number(r.size) || 1, 0.4, 2) * 100);
+    const { fx, fy } = regionTextOffsetFrac(r);
+    els.angleRange.value = String(angle);
+    els.angleVal.textContent = `${angle}°`;
+    els.sizeRange.value = String(sizePct);
+    els.sizeVal.textContent = `${sizePct}%`;
+    els.offXRange.value = String(Math.round(fx * 100));
+    els.offXVal.textContent = String(Math.round(fx * 100));
+    els.offYRange.value = String(Math.round(fy * 100));
+    els.offYVal.textContent = String(Math.round(fy * 100));
+  }
+  els.bubbleImgBtn.textContent = r.image ? 'เปลี่ยนรูป' : '＋ ใส่รูปในกล่อง';
+  els.bubbleImgClearBtn.hidden = !r.image;
+}
+
+function updateBubbleVisual(page, r) {
+  const el = els.overlay.querySelector(`.bubble[data-id="${r.id}"]`);
+  if (!el) return;
+  positionBubble(page, r, el);
+  el.querySelectorAll('.bubble-edit, .bubble-img').forEach((n) => {
+    n.style.transform = textTransform(r);
+  });
+  applyFontSize(page, r, el);
+}
+
+function toggleButtons() {
+  const pages = state.pages;
+  const anyToTranslate = pages.some((p) => p.status === 'idle' || p.status === 'error');
+  els.translateAllBtn.disabled = state.translatingAll || !pages.length || !anyToTranslate;
+  els.translateAllLabel.textContent = state.translatingAll ? 'กำลังแปล...' : 'แปลทั้งตอน';
+  const hasOut = (p) => p.regions.some((r) => hasContent(r)) || (p.cleans || []).length > 0;
+  els.downloadAllBtn.disabled = state.translatingAll || !pages.some(hasOut);
+  els.exportLongBtn.disabled = els.downloadAllBtn.disabled
+    || !(currentChapter()?.pages || []).some(hasOut);
+}
+
+function applyZoom() {
+  els.stage.style.width = Math.round(state.zoom * 100) + '%';
+  els.zoomLabel.textContent = Math.round(state.zoom * 100) + '%';
+  applyOverlayFonts(currentPage());
+}
+
+function setZoom(z) {
+  state.zoom = clamp(Math.round(z * 100) / 100, 0.4, 3);
+  applyZoom();
+}
+
+function setTab(name) {
+  state.activeTab = name;
+  els.tabs.forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
+  els.panes.forEach((p) => { p.hidden = p.dataset.pane !== name; });
+  if (name === 'glossary') renderGlossary();
+  if (name === 'memory') renderMemory();
+}
+
+/* =========================================================
+   Glossary / project memory (proper nouns saved while translating)
+   ========================================================= */
+
+function currentGlossary() {
+  const project = currentProject();
+  if (!project) return [];
+  if (!Array.isArray(project.glossary)) project.glossary = [];
+  return project.glossary;
+}
+
+function termTranslation(term) {
+  if (!term || !term.translations) return '';
+  return term.translations[state.lang] || Object.values(term.translations).find(Boolean) || '';
+}
+
+function memoryForLang(lang) {
+  return currentGlossary()
+    .map((t) => ({ source: t.source, translation: t.translations?.[lang] || '', type: t.type || 'other' }))
+    .filter((t) => t.translation);
+}
+
+function mergeTerms(list, lang) {
+  const glossary = currentGlossary();
+  if (!Array.isArray(list)) return 0;
+  let added = 0;
+  for (const t of list) {
+    const source = String(t?.source || '').trim();
+    const translation = String(t?.translation || '').trim();
+    if (!source || !translation) continue;
+    const type = TERM_TYPES[t?.type] ? t.type : 'other';
+    const key = source.toLowerCase();
+    const existing = glossary.find((g) => g.source.toLowerCase() === key);
+    if (existing) {
+      if (!existing.translations) existing.translations = {};
+      existing.translations[lang] = translation;
+      if (existing.type === 'other' && type !== 'other') existing.type = type;
+    } else {
+      glossary.push({ id: uid(), source, translations: { [lang]: translation }, type });
+      added++;
+    }
+  }
+  return added;
+}
+
+function addTerm(source, target, type) {
+  const glossary = currentGlossary();
+  const key = source.toLowerCase();
+  const existing = glossary.find((g) => g.source.toLowerCase() === key);
+  if (existing) {
+    if (!existing.translations) existing.translations = {};
+    existing.translations[state.lang] = target;
+    existing.type = type;
+  } else {
+    glossary.push({ id: uid(), source, translations: { [state.lang]: target }, type });
+  }
+}
+
+function renderMemory() {
+  const glossary = currentGlossary();
+  els.memCount.textContent = `${glossary.length} คำ`;
+  els.memEmpty.hidden = glossary.length > 0;
+  els.memStats.innerHTML = '';
+  const counts = {};
+  glossary.forEach((t) => { const k = TERM_TYPES[t.type] ? t.type : 'other'; counts[k] = (counts[k] || 0) + 1; });
+  Object.entries(counts).forEach(([type, n]) => {
+    const span = document.createElement('span');
+    span.className = 'mem-stat';
+    span.textContent = `${TERM_TYPES[type]} ${n}`;
+    els.memStats.append(span);
+  });
+  els.clearMemoryBtn.disabled = glossary.length === 0;
+}
+
+function renderGlossary() {
+  const q = (els.termSearch.value || '').trim().toLowerCase();
+  const list = currentGlossary().filter((t) => !q
+    || t.source.toLowerCase().includes(q)
+    || termTranslation(t).toLowerCase().includes(q));
+  els.glossaryList.innerHTML = '';
+  if (!list.length) {
+    const e = document.createElement('div');
+    e.className = 'bl-empty';
+    e.textContent = q
+      ? 'ไม่พบคำศัพท์ที่ค้นหา'
+      : 'ยังไม่มีคำศัพท์ ระบบจะเก็บคำเฉพาะให้อัตโนมัติเมื่อแปล หรือกด "＋ เพิ่มคำศัพท์ใหม่"';
+    els.glossaryList.append(e);
+    return;
+  }
+  list.forEach((t) => {
+    const item = document.createElement('div');
+    item.className = 'bl-item';
+    item.dataset.id = t.id;
+
+    const head = document.createElement('div');
+    head.className = 'bl-head';
+    const tag = document.createElement('span');
+    tag.className = 'bl-tag';
+    tag.textContent = TERM_TYPES[t.type] || TERM_TYPES.other;
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'icon-btn';
+    del.textContent = '×';
+    del.title = 'ลบคำศัพท์นี้';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const project = currentProject();
+      if (!project) return;
+      project.glossary = currentGlossary().filter((g) => g.id !== t.id);
+      renderGlossary();
+      renderMemory();
+    });
+    head.append(tag, del);
+
+    const src = document.createElement('div');
+    src.className = 'bl-source';
+    const sName = document.createElement('span');
+    sName.textContent = 'Original: ' + t.source;
+    sName.title = t.source;
+    src.append(sName);
+
+    const text = document.createElement('div');
+    text.className = 'bl-text';
+    text.textContent = termTranslation(t) || '—';
+
+    item.append(head, src, text);
+    els.glossaryList.append(item);
+  });
+}
+
+// Each page of the chapter is one sheet inside the single scrolling stage,
+// stacked edge to edge with no gap (like a webtoon). The sheet you click is
+// the page you edit; its bubbles sit in an overlay on top of its canvas.
+const pageViews = new Map();
+
+function ensureStage() {
+  const ids = new Set(state.pages.map((p) => p.id));
+  for (const [id, v] of [...pageViews]) {
+    if (!ids.has(id)) {
+      v.wrap.remove();
+      pageViews.delete(id);
+    }
+  }
+  for (const page of state.pages) {
+    if (pageViews.has(page.id)) continue;
+    const wrap = document.createElement('div');
+    wrap.className = 'page-sheet';
+    wrap.dataset.id = page.id;
+    wrap.title = page.name;
+    const canvas = document.createElement('canvas');
+    canvas.width = page.width;
+    canvas.height = page.height;
+    const overlay = document.createElement('div');
+    overlay.className = 'overlay';
+    wrap.append(canvas, overlay);
+    // Click a page to open it for editing. The scroll position stays the same.
+    wrap.addEventListener('click', (e) => {
+      const bubbleId = e.target && e.target.closest ? e.target.closest('.bubble')?.dataset?.id : null;
+      if (state.pickColor) return;
+      if (state.currentId !== page.id) {
+        selectPage(page.id, false);
+        if (bubbleId) selectBubble(bubbleId);
+        return;
+      }
+      if (bubbleId) selectBubble(bubbleId);
+    });
+    overlay.addEventListener('click', onOverlayClick, true);
+    overlay.addEventListener('pointerdown', (e) => {
+      if (state.currentId !== page.id) return;
+      if (state.cleanMode) startCleanDrag(e, page, overlay);
+      else if (state.pickTextMode) startPickTextDrag(e, page, overlay);
+    });
+    const v = { wrap, canvas, overlay };
+    pageViews.set(page.id, v);
+    els.stage.append(wrap);
+  }
+}
+
+function viewFor(page) {
+  return page ? pageViews.get(page.id) || null : null;
+}
+
+// Paint one page the same way the PNG export does (cleaned art + translated text).
+function paintSheet(page, canvas) {
+  if (state.showOriginal) {
+    canvas.getContext('2d').drawImage(page.img, 0, 0);
+    return;
+  }
+  paintPage(canvas.getContext('2d'), page);
+}
+
+// Redraw one page in the stage after its content changed.
+function refreshSheet(page) {
+  const v = viewFor(page);
+  if (!v) return;
+  if (page.id === state.currentId) drawBase(page);
+  else paintSheet(page, v.canvas);
+}
+
+function renderEditor() {
+  const page = currentPage();
+  const has = Boolean(page);
+  els.emptyState.hidden = has;
+  els.editor.hidden = !has;
+  els.pageCount.textContent = String(state.pages.length);
+  if (!has) {
+    const project = currentProject();
+    const chapter = currentChapter();
+    els.chapterTitle.textContent = chapter ? chapter.name : (project ? project.name : 'ตอนที่ 1');
+    els.chapterTitle.title = els.chapterTitle.textContent;
+    els.boxTabCount.textContent = '0';
+    if (els.cleanToolBtn) els.cleanToolBtn.disabled = true;
+    if (els.cleanBubbleBtn) els.cleanBubbleBtn.disabled = true;
+    if (els.pickTextBtn) els.pickTextBtn.disabled = true;
+    if (els.mergeNextBtn) els.mergeNextBtn.disabled = true;
+    renderBubbleList(null);
+    return;
+  }
+
+  ensureStage();
+  els.showOriginal.checked = state.showOriginal;
+  for (const p of state.pages) {
+    const v = viewFor(p);
+    if (!v) continue;
+    const active = p.id === state.currentId;
+    v.wrap.classList.toggle('active', active);
+    if (active) {
+      els.canvas = v.canvas;
+      els.overlay = v.overlay;
+      drawBase(p);
+    } else {
+      v.overlay.innerHTML = '';
+      v.overlay.classList.remove('picking', 'cleaning', 'textpicking');
+      paintSheet(p, v.canvas);
+    }
+  }
+  renderOverlays(page);
+  syncEditorMeta(page);
+  renderBubbleList(page);
+  applyZoom();
+}
+
+function renderAll() {
+  renderEditor();
+  toggleButtons();
+}
+
+function selectPage(id, scroll = true) {
+  const changed = state.currentId !== id;
+  stopCleanMode();
+  state.currentId = id;
+  state.showOriginal = false;
+  state.selectedId = null;
+  if (state.pickColor) stopPickColor();
+  renderAll();
+  const v = viewFor(currentPage());
+  if (!v) return;
+  if (scroll) v.wrap.scrollIntoView({ block: 'start' });
+  else if (changed) v.wrap.scrollIntoView({ block: 'nearest' });
+}
+
+function removePage(id) {
+  const idx = state.pages.findIndex((p) => p.id === id);
+  if (idx < 0) return;
+  const [page] = state.pages.splice(idx, 1);
+  if (page) URL.revokeObjectURL(page.src);
+  if (state.currentId === id) {
+    const next = state.pages[idx] || state.pages[idx - 1] || null;
+    state.currentId = next ? next.id : null;
+    state.showOriginal = false;
+    state.selectedId = null;
+  }
+  renderAll();
+}
+
+// "รวมกับหน้าถัดไป": join this page and the next page into one long page, so a
+// bubble that is split across the page seam becomes one continuous picture.
+function mergeNextPage(page) {
+  if (!page) return;
+  const idx = state.pages.indexOf(page);
+  if (idx < 0 || idx >= state.pages.length - 1) {
+    toast('ไม่มีหน้าถัดไปให้รวม', true);
+    return;
+  }
+  if (page.status === 'translating') return;
+  const next = state.pages[idx + 1];
+  if (next.status === 'translating') {
+    toast('หน้าถัดไปกำลังแปลอยู่ รอสักครู่แล้วลองใหม่', true);
+    return;
+  }
+  const W = Math.max(page.width, next.width);
+  const H = page.height + next.height;
+  const cv = document.createElement('canvas');
+  cv.width = W;
+  cv.height = H;
+  const ctx = cv.getContext('2d');
+  const dx1 = Math.round((W - page.width) / 2);
+  const dx2 = Math.round((W - next.width) / 2);
+  ctx.drawImage(page.img, dx1, 0);
+  ctx.drawImage(next.img, dx2, page.height);
+  const shiftRegion = (r, dx, dy) => {
+    if (!dx && !dy) return;
+    r.box.x += dx;
+    r.box.y += dy;
+    if (Array.isArray(r.shape)) r.shape = r.shape.map(([x, y]) => [x + dx, y + dy]);
+    if (r._patch && r._patch.box) {
+      r._patch.box.x += dx;
+      r._patch.box.y += dy;
+    }
+  };
+  for (const r of page.regions) shiftRegion(r, dx1, 0);
+  for (const r of next.regions) shiftRegion(r, dx2, page.height);
+  for (const c of page.cleans || []) c.box.x += dx1;
+  for (const c of next.cleans || []) {
+    c.box.x += dx2;
+    c.box.y += page.height;
+  }
+  page.regions = [...page.regions, ...next.regions];
+  page.cleans = [...(page.cleans || []), ...(next.cleans || [])];
+  const hadContent = page.regions.length > 0 || page.cleans.length > 0;
+  page.img = cv;
+  page.width = W;
+  page.height = H;
+  page._src = null;
+  page.status = hadContent ? 'done' : 'idle';
+  page.error = null;
+  page.progress = '';
+  page.name = `${page.name}+${next.name}`;
+  state.pages.splice(idx + 1, 1);
+  URL.revokeObjectURL(next.src);
+  URL.revokeObjectURL(page.src);
+  page.src = '';
+  // Rebuild this page's sheet with the new size.
+  const oldView = pageViews.get(page.id);
+  if (oldView) {
+    oldView.wrap.remove();
+    pageViews.delete(page.id);
+  }
+  state.currentId = page.id;
+  state.selectedId = null;
+  state.showOriginal = false;
+  renderAll();
+  toast(`รวมกับหน้า "${next.name}" แล้ว (เหลือ ${state.pages.length} หน้า)`);
+}
+
+/* =========================================================
+   Adding pages
+   ========================================================= */
+
+async function loadFiles(fileList) {
+  const files = [...fileList].filter((f) => /^image\/(png|jpeg|webp)$/i.test(f.type) || /\.(png|jpe?g|webp)$/i.test(f.name));
+  if (!files.length) {
+    toast('รองรับเฉพาะไฟล์ JPG, PNG และ WebP', true);
+    return;
+  }
+  let firstId = null;
+  for (const file of files) {
+    let url = null;
+    let img = null;
+    try {
+      url = URL.createObjectURL(file);
+      img = await loadImage(url);
+    } catch {
+      if (url) URL.revokeObjectURL(url);
+      toast(`เปิดไฟล์ ${file.name} ไม่ได้`, true);
+      continue;
+    }
+    const page = {
+      id: uid(),
+      name: file.name.replace(/\.[^.]+$/, '') || 'page',
+      src: url,
+      img,
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+      regions: [],
+      cleans: [],
+      status: 'idle',
+      error: null,
+      progress: '',
+    };
+    state.pages.push(page);
+    if (!firstId) firstId = page.id;
+  }
+  if (firstId) {
+    selectPage(firstId);
+    toast(`เพิ่มแล้ว ${files.length} หน้า`);
+  } else {
+    renderAll();
+  }
+}
+
+/* =========================================================
+   Translation
+   ========================================================= */
+
+async function translatePage(page) {
+  if (page.status === 'translating') return;
+  page.status = 'translating';
+  page.error = null;
+  page.progress = '';
+  syncEditorMeta(page);
+  toggleButtons();
+
+  let ok = false;
+  let newTerms = 0;
+  try {
+    const chunks = planChunks(page);
+    const regions = [];
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      page.progress = chunks.length > 1 ? `กำลังแปล ${i + 1}/${chunks.length}` : 'กำลังแปล...';
+      syncEditorMeta(page);
+
+      const image = chunkToDataUrl(page, chunk);
+      let res;
+      try {
+        res = await fetch('/api/translate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            image,
+            targetLang: state.lang,
+            preset: state.style.preset,
+            memory: memoryForLang(state.lang),
+          }),
+        });
+      } catch {
+        throw new Error('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้');
+      }
+      let data = null;
+      try { data = await res.json(); } catch {}
+      if (!res.ok) throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
+
+      newTerms += mergeTerms(data.terms, state.lang);
+      renderMemory();
+      renderGlossary();
+
+      for (const raw of data.regions || []) {
+        const r = mapRegion(raw, chunk, page);
+        if (!r) continue;
+        if (chunk.skipTop && r.box.y + r.box.h / 2 < chunk.y + chunk.skipTop) continue;
+        if (r.box.w < 6 || r.box.h < 6) continue;
+        regions.push(r);
+      }
+    }
+    page.regions = regions;
+    page.status = 'done';
+    ok = true;
+  } catch (err) {
+    page.status = 'error';
+    page.error = err?.message || String(err);
+  }
+  page.progress = '';
+  toggleButtons();
+
+  if (page.id === state.currentId) {
+    if (ok) {
+      state.showOriginal = false;
+      els.showOriginal.checked = false;
+    }
+    renderEditor();
+    toggleButtons();
+  } else {
+    refreshSheet(page);
+  }
+  if (!ok) {
+    toast(page.error || 'แปลไม่สำเร็จ', true);
+  } else if (newTerms > 0) {
+    toast(`แปลแล้ว · เก็บคำเฉพาะใหม่ ${newTerms} คำ ไว้ในความจำ`);
+  }
+}
+
+async function retranslateCurrent() {
+  const page = currentPage();
+  if (!page || page.status === 'translating') return;
+  if (!state.config?.configured) {
+    els.setupBanner.hidden = false;
+    toast('ยังไม่ได้ใส่ API key — ดูวิธีตั้งค่าด้านบน', true);
+    return;
+  }
+  page.regions = [];
+  state.showOriginal = false;
+  els.showOriginal.checked = false;
+  renderEditor();
+  await translatePage(page);
+}
+
+async function translateAll() {
+  if (state.translatingAll) return;
+  if (!state.config?.configured) {
+    els.setupBanner.hidden = false;
+    toast('ยังไม่ได้ใส่ API key — ดูวิธีตั้งค่าด้านบน', true);
+    return;
+  }
+  const todo = state.pages.filter((p) => p.status === 'idle' || p.status === 'error');
+  if (!todo.length) {
+    toast('ทุกหน้าแปลแล้ว');
+    return;
+  }
+  state.translatingAll = true;
+  toggleButtons();
+  for (const page of todo) {
+    await translatePage(page);
+  }
+  state.translatingAll = false;
+  toggleButtons();
+  renderEditor();
+  toggleButtons();
+}
+
+/* =========================================================
+   Downloads
+   ========================================================= */
+
+function triggerDownload(href, filename) {
+  const a = document.createElement('a');
+  a.href = href;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+function downloadCurrent() {
+  const page = currentPage();
+  if (!page) return;
+  triggerDownload(exportPage(page), `${safeName(page.name)}-${state.lang}.png`);
+}
+
+async function downloadAll() {
+  const pages = state.pages.filter((p) => p.regions.some((r) => hasContent(r)) || (p.cleans || []).length > 0);
+  if (!pages.length) {
+    toast('ยังไม่มีข้อความที่แปลแล้ว', true);
+    return;
+  }
+  if (pages.length === 1) {
+    triggerDownload(exportPage(pages[0]), `${safeName(pages[0].name)}-${state.lang}.png`);
+    return;
+  }
+  if (typeof JSZip === 'undefined') {
+    toast('โหลดตัวสร้าง ZIP ไม่สำเร็จ', true);
+    return;
+  }
+  try {
+    const zip = new JSZip();
+    pages.forEach((page, i) => {
+      const dataUrl = exportPage(page);
+      zip.file(`${pad2(i + 1)}-${safeName(page.name)}-${state.lang}.png`, dataUrl.split(',')[1], { base64: true });
+    });
+    const blob = await zip.generateAsync({ type: 'blob' });
+    const url = URL.createObjectURL(blob);
+    triggerDownload(url, `manga-${state.lang}-${pages.length}p.zip`);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (err) {
+    toast('สร้างไฟล์ ZIP ไม่สำเร็จ: ' + (err?.message || err), true);
+  }
+}
+
+/* =========================================================
+   Misc actions
+   ========================================================= */
+
+function addManualBox() {
+  const page = currentPage();
+  if (!page || page.status === 'translating') return;
+  const w = Math.min(page.width * 0.34, page.width - 4);
+  const h = Math.min(Math.max(page.height * 0.1, 40), page.height * 0.4);
+  const region = {
+    id: uid(),
+    box: { x: (page.width - w) / 2, y: Math.max(0, page.height * 0.4 - h / 2), w, h },
+    shape: null,
+    shapeFrac: null,
+    shapeStyle: 'auto',
+    place: 'auto',
+    original: '',
+    translation: '',
+    kind: 'speech',
+    fill: state.style.boxTouched ? state.style.boxColor : '#ffffff',
+    color: state.style.colorTouched ? state.style.textColor : (luminance(state.style.boxTouched ? state.style.boxColor : '#ffffff') < 0.45 ? '#ffffff' : '#141414'),
+    color2: null,
+    gradientAngle: 90,
+    bold: true,
+    italic: false,
+    align: 'center',
+    font: 'sans',
+    fontPick: '',
+    fontSize: null,
+    outlineColor: null,
+    glowColor: null,
+    glow: false,
+    parts: null,
+    angle: 0,
+    size: 1,
+    offset: [500, 500],
+    artBg: false,
+    moved: false,
+    visible: true,
+    rot: 0,
+    skewX: 0,
+    skewY: 0,
+    image: null,
+    _img: null,
+    opacity: null,
+  };
+  page.regions.push(region);
+  drawBase(page);
+  renderOverlays(page);
+  syncEditorMeta(page);
+  renderBubbleList(page);
+  selectBubble(region.id, true);
+}
+
+function setShowOriginal(value) {
+  state.showOriginal = value;
+  if (!currentPage()) return;
+  renderEditor();
+}
+
+function renderConfig() {
+  const cfg = state.config;
+  const configured = Boolean(cfg?.configured);
+  els.setupBanner.hidden = configured;
+  if (cfg?.model) els.bannerModel.textContent = cfg.model;
+}
+
+/* =========================================================
+   AI settings: API keys + model
+   ========================================================= */
+
+async function refreshConfig() {
+  try {
+    const res = await fetch('/api/config');
+    if (res.ok) state.config = await res.json();
+  } catch {}
+  renderConfig();
+}
+
+function openSettings() {
+  els.settingsModal.hidden = false;
+  renderSettings();
+  loadModels();
+}
+
+async function loadModels() {
+  try {
+    const res = await fetch('/api/models');
+    if (!res.ok) return;
+    const data = await res.json();
+    state.models = data.models || [];
+    state.modelSource = data.source || 'static';
+    renderModelOptions();
+  } catch {}
+}
+
+function renderModelOptions() {
+  const s = state.settings;
+  if (!s) return;
+  const models = state.models && state.models.length ? state.models : (s.models || []);
+  const current = s.model || '';
+  const list = [...models];
+  if (current && !list.includes(current)) list.unshift(current);
+  els.modelSelect.innerHTML = '';
+  const addOpt = (value, label) => {
+    const o = document.createElement('option');
+    o.value = value;
+    o.textContent = label;
+    els.modelSelect.append(o);
+  };
+  list.forEach((m) => addOpt(m, m + (m === s.envModel ? ' (ค่าเริ่มต้น)' : '')));
+  addOpt('', 'ใช้ค่าเริ่มต้นจากไฟล์ .env (' + (s.envModel || '-') + ')');
+  addOpt('__custom__', 'กำหนดเอง...');
+  els.modelSelect.value = current;
+  els.modelInput.value = current;
+  els.modelInput.hidden = true;
+  els.modelSource.hidden = state.modelSource !== 'live';
+  els.modelSource.textContent = state.modelSource === 'live' ? 'รายการสดจาก Google' : '';
+}
+
+function closeSettings() {
+  els.settingsModal.hidden = true;
+}
+
+function renderSettings() {
+  const s = state.settings;
+  if (!s) return;
+  els.keyCount.textContent = `${s.keys.length} คีย์`;
+  els.settingsBaseUrl.textContent = s.baseUrl || '';
+  els.rotateKeys.checked = Boolean(s.rotate);
+  els.modelInput.value = s.model || '';
+  els.envModelLabel.textContent = s.envModel || '-';
+  if (!state.models || !state.models.length) state.models = s.models || [];
+  renderModelOptions();
+  els.keyList.innerHTML = '';
+  if (!s.keys.length) {
+    const e = document.createElement('div');
+    e.className = 'bl-empty';
+    e.textContent = 'ยังไม่มีคีย์ เพิ่มคีย์แรกด้านล่างได้เลย';
+    els.keyList.append(e);
+    return;
+  }
+  s.keys.forEach((k) => {
+    const row = document.createElement('div');
+    row.className = 'key-item' + (k.active ? ' active' : '');
+
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'activeKey';
+    radio.checked = Boolean(k.active);
+    radio.title = 'ใช้คีย์นี้เป็นคีย์หลัก';
+    radio.addEventListener('change', () => updateSettings({ activeKeyId: k.id }));
+
+    const meta = document.createElement('div');
+    meta.className = 'key-meta';
+    const name = document.createElement('strong');
+    name.textContent = k.label;
+    name.title = k.label;
+    const mask = document.createElement('span');
+    mask.className = 'key-mask';
+    mask.textContent = k.masked + (k.source === 'env' ? ' · ไฟล์ .env' : '');
+    meta.append(name, mask);
+
+    row.append(radio, meta);
+    if (k.source !== 'env') {
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'icon-btn';
+      del.textContent = '×';
+      del.title = 'ลบคีย์นี้';
+      del.addEventListener('click', () => deleteKey(k.id));
+      row.append(del);
+    }
+    els.keyList.append(row);
+  });
+}
+
+async function updateSettings(patch) {
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
+    state.settings = data;
+    renderSettings();
+    await refreshConfig();
+  } catch (err) {
+    toast(err?.message || 'บันทึกการตั้งค่าไม่สำเร็จ', true);
+  }
+}
+
+async function addKey() {
+  const key = els.keyValueInput.value.trim();
+  const label = els.keyLabelInput.value.trim();
+  if (!key) {
+    toast('วางคีย์ API ก่อน', true);
+    els.keyValueInput.focus();
+    return;
+  }
+  els.addKeyBtn.disabled = true;
+  try {
+    const res = await fetch('/api/settings/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label, key }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
+    state.settings = data;
+    els.keyLabelInput.value = '';
+    els.keyValueInput.value = '';
+    renderSettings();
+    await refreshConfig();
+    toast('เพิ่มคีย์แล้ว');
+  } catch (err) {
+    toast(err?.message || 'เพิ่มคีย์ไม่สำเร็จ', true);
+  } finally {
+    els.addKeyBtn.disabled = false;
+  }
+}
+
+async function deleteKey(id) {
+  try {
+    const res = await fetch(`/api/settings/keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
+    state.settings = data;
+    renderSettings();
+    await refreshConfig();
+    toast('ลบคีย์แล้ว');
+  } catch (err) {
+    toast(err?.message || 'ลบคีย์ไม่สำเร็จ', true);
+  }
+}
+
+/* =========================================================
+   Events + init
+   ========================================================= */
+
+function bindEvents() {
+  els.fileInput.addEventListener('change', async () => {
+    const files = [...els.fileInput.files];
+    els.fileInput.value = '';
+    if (files.length) await loadFiles(files);
+  });
+
+  els.dropzone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      els.fileInput.click();
+    }
+  });
+
+  window.addEventListener('dragover', (e) => {
+    if (![...(e.dataTransfer?.types || [])].includes('Files')) return;
+    e.preventDefault();
+    els.dropzone.classList.add('dragover');
+  });
+  window.addEventListener('dragleave', (e) => {
+    if (e.relatedTarget === null) els.dropzone.classList.remove('dragover');
+  });
+  window.addEventListener('drop', async (e) => {
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    els.dropzone.classList.remove('dragover');
+    await loadFiles(e.dataTransfer.files);
+  });
+
+  document.addEventListener('paste', async (e) => {
+    const target = e.target;
+    if (target && (target.isContentEditable || /INPUT|TEXTAREA|SELECT/.test(target.tagName || ''))) return;
+    const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+    if (files.length) {
+      e.preventDefault();
+      await loadFiles(files);
+    }
+  });
+
+  els.translateAllBtn.addEventListener('click', translateAll);
+  els.retranslateBtn.addEventListener('click', retranslateCurrent);
+  els.addBoxBtn.addEventListener('click', addManualBox);
+  if (els.pickTextBtn) els.pickTextBtn.addEventListener('click', () => setPickTextMode(!state.pickTextMode));
+  const onCleanBtn = () => setCleanMode(!state.cleanMode);
+  if (els.cleanToolBtn) els.cleanToolBtn.addEventListener('click', onCleanBtn);
+  if (els.cleanBubbleBtn) els.cleanBubbleBtn.addEventListener('click', onCleanBtn);
+  els.deletePageBtn.addEventListener('click', () => {
+    const page = currentPage();
+    if (page) removePage(page.id);
+  });
+  if (els.mergeNextBtn) {
+    els.mergeNextBtn.addEventListener('click', () => {
+      const page = currentPage();
+      if (page) mergeNextPage(page);
+    });
+  }
+
+  els.downloadPageBtn.addEventListener('click', () => {
+    els.exportMenu.hidden = !els.exportMenu.hidden;
+  });
+  els.exportPngBtn.addEventListener('click', () => {
+    els.exportMenu.hidden = true;
+    downloadCurrent();
+  });
+  els.downloadAllBtn.addEventListener('click', () => {
+    els.exportMenu.hidden = true;
+    downloadAll();
+  });
+  els.exportLongBtn.addEventListener('click', () => {
+    els.exportMenu.hidden = true;
+    exportLongStrip();
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest || !e.target.closest('.export-wrap')) els.exportMenu.hidden = true;
+  });
+
+  els.zoomIn.addEventListener('click', () => setZoom(state.zoom + 0.15));
+  els.zoomOut.addEventListener('click', () => setZoom(state.zoom - 0.15));
+  els.zoomFit.addEventListener('click', () => setZoom(1));
+  els.backBtn.addEventListener('click', () => leaveChapter());
+  els.chBackBtn.addEventListener('click', () => goHome());
+  els.createChapterBtn.addEventListener('click', createChapter);
+  els.chapterNameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      createChapter();
+    }
+  });
+
+  els.addTermBtn.addEventListener('click', () => {
+    els.termForm.hidden = !els.termForm.hidden;
+    if (!els.termForm.hidden) els.termSource.focus();
+  });
+  els.termCancelBtn.addEventListener('click', () => { els.termForm.hidden = true; });
+  els.termForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const source = els.termSource.value.trim();
+    const target = els.termTarget.value.trim();
+    if (!source || !target) {
+      toast('ใส่ทั้งคำในต้นฉบับและคำแปล', true);
+      return;
+    }
+    addTerm(source, target, TERM_TYPES[els.termType.value] ? els.termType.value : 'other');
+    els.termSource.value = '';
+    els.termTarget.value = '';
+    els.termForm.hidden = true;
+    renderGlossary();
+    renderMemory();
+    toast(`บันทึกคำศัพท์ "${source}" แล้ว`);
+  });
+  els.termSearch.addEventListener('input', renderGlossary);
+  els.clearMemoryBtn.addEventListener('click', () => {
+    const project = currentProject();
+    if (!project) return;
+    project.glossary = [];
+    renderMemory();
+    renderGlossary();
+    toast('ล้างความจำของโปรเจกต์แล้ว');
+  });
+
+  els.settingsBtn.addEventListener('click', openSettings);
+  els.bannerSettingsBtn.addEventListener('click', openSettings);
+  els.settingsCloseBtn.addEventListener('click', closeSettings);
+  els.settingsDoneBtn.addEventListener('click', closeSettings);
+  els.settingsModal.addEventListener('click', (e) => {
+    if (e.target === els.settingsModal) closeSettings();
+  });
+  els.rotateKeys.addEventListener('change', () => updateSettings({ rotate: els.rotateKeys.checked }));
+  els.addKeyBtn.addEventListener('click', addKey);
+  els.keyValueInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); addKey(); }
+  });
+  els.modelSelect.addEventListener('change', () => {
+    if (els.modelSelect.value === '__custom__') {
+      els.modelInput.hidden = false;
+      els.modelInput.value = state.settings?.model || '';
+      els.modelInput.focus();
+      return;
+    }
+    els.modelInput.hidden = true;
+    updateSettings({ model: els.modelSelect.value });
+  });
+  els.modelInput.addEventListener('change', () => {
+    const value = els.modelInput.value.trim();
+    updateSettings({ model: value });
+  });
+
+  els.newProjectBtn.addEventListener('click', openProjectModal);
+  els.projectCreateBtn.addEventListener('click', createProject);
+  els.projectCancelBtn.addEventListener('click', closeProjectModal);
+  els.projectModal.addEventListener('click', (e) => {
+    if (e.target === els.projectModal) closeProjectModal();
+  });
+  els.projectNameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      createProject();
+    } else if (e.key === 'Escape') {
+      closeProjectModal();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!els.settingsModal.hidden) closeSettings();
+    else if (!els.projectModal.hidden) closeProjectModal();
+    else if (state.cleanMode) stopCleanMode();
+    else if (state.pickTextMode) stopPickTextMode();
+  });
+
+  els.tabs.forEach((t) => t.addEventListener('click', () => setTab(t.dataset.tab)));
+
+  const bindRange = (input, out, key) => {
+    input.addEventListener('input', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      r[key] = Number(input.value);
+      out.textContent = `${r[key]}°`;
+      updateBubbleVisual(page, r);
+      drawBase(page);
+    });
+  };
+  bindRange(els.rotRange, els.rotVal, 'rot');
+  bindRange(els.skewXRange, els.skewXVal, 'skewX');
+  bindRange(els.skewYRange, els.skewYVal, 'skewY');
+
+  // Text layout sliders: tilt angle, size, and up/down/left/right offset.
+  const setTextOffset = (fx, fy) => {
+    const page = currentPage();
+    const r = selectedRegion(page);
+    if (!r) return;
+    r.offset = [Math.round(500 + fx * 1000), Math.round(500 + fy * 1000)];
+    els.offXRange.value = String(Math.round(fx * 100));
+    els.offYRange.value = String(Math.round(fy * 100));
+    els.offXVal.textContent = String(Math.round(fx * 100));
+    els.offYVal.textContent = String(Math.round(fy * 100));
+    updateBubbleVisual(page, r);
+    drawBase(page);
+  };
+  if (els.angleRange) {
+    els.angleRange.addEventListener('input', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      r.angle = Number(els.angleRange.value);
+      els.angleVal.textContent = `${r.angle}°`;
+      updateBubbleVisual(page, r);
+      drawBase(page);
+    });
+    els.sizeRange.addEventListener('input', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      r.size = clamp(Number(els.sizeRange.value) / 100, 0.4, 2);
+      els.sizeVal.textContent = `${Math.round(r.size * 100)}%`;
+      updateBubbleVisual(page, r);
+      drawBase(page);
+    });
+    els.offXRange.addEventListener('input', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      setTextOffset(Number(els.offXRange.value) / 100, regionTextOffsetFrac(r).fy);
+    });
+    els.offYRange.addEventListener('input', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      setTextOffset(regionTextOffsetFrac(r).fx, Number(els.offYRange.value) / 100);
+    });
+  }
+
+  if (els.bubbleShape) {
+    els.bubbleShape.addEventListener('change', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      r.shapeStyle = els.bubbleShape.value;
+      drawBase(page);
+      applyOverlayFonts(page);
+    });
+  }
+
+  if (els.bubbleFont) {
+    els.bubbleFont.addEventListener('change', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      r.fontPick = els.bubbleFont.value;
+      applyOverlayFonts(page);
+      drawBase(page);
+    });
+  }
+
+  // Style only the selected letters inside the bubble (colour, size, font...).
+  if (els.selColor) {
+    const selRegion = () => selectedRegion(currentPage());
+    els.selColor.addEventListener('input', () => {
+      const r = selRegion();
+      if (!r) return;
+      applySelectionPatch(r, { color: els.selColor.value.toLowerCase(), color2: null });
+    });
+    els.selSize.addEventListener('change', () => {
+      const r = selRegion();
+      if (!r) return;
+      const v = els.selSize.value;
+      applySelectionPatch(r, { size: v === '' ? undefined : Number(v) / 100 });
+    });
+    els.selFont.addEventListener('change', () => {
+      const r = selRegion();
+      if (!r) return;
+      const v = els.selFont.value;
+      applySelectionPatch(r, { font: v === '' ? undefined : v });
+    });
+    els.selBold.addEventListener('click', () => {
+      const r = selRegion();
+      if (!r) return;
+      const cur = selectionStyleAt(r, currentBubbleSelection(r));
+      applySelectionPatch(r, { bold: !(cur && cur.st.bold) });
+    });
+    els.selItalic.addEventListener('click', () => {
+      const r = selRegion();
+      if (!r) return;
+      const cur = selectionStyleAt(r, currentBubbleSelection(r));
+      applySelectionPatch(r, { italic: !(cur && cur.st.italic) });
+    });
+    els.selReset.addEventListener('click', () => {
+      const r = selRegion();
+      if (!r) return;
+      applySelectionPatch(r, null, true);
+    });
+  }
+
+  els.bubbleResetBtn.addEventListener('click', () => {
+    const page = currentPage();
+    const r = selectedRegion(page);
+    if (!r) return;
+    r.rot = 0;
+    r.skewX = 0;
+    r.skewY = 0;
+    r.angle = 0;
+    updateBubbleVisual(page, r);
+    updateBubbleTools(page);
+    drawBase(page);
+  });
+
+  if (els.bubbleRecleanBtn) {
+    els.bubbleRecleanBtn.addEventListener('click', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      recleanRegion(page, r);
+    });
+  }
+
+  els.pickColorBtn.addEventListener('click', () => {
+    const page = currentPage();
+    if (!page || !selectedRegion(page)) return;
+    state.pickColor = !state.pickColor;
+    if (state.pickColor) stopCleanMode();
+    els.pickColorBtn.classList.toggle('active', state.pickColor);
+    els.overlay.classList.toggle('picking', state.pickColor);
+    if (state.pickColor) toast('คลิกบนรูปเพื่อดูดสีพื้นหลังมาใช้กับกล่องนี้');
+  });
+
+  els.bubbleImgBtn.addEventListener('click', () => els.bubbleImgInput.click());
+  els.bubbleImgInput.addEventListener('change', async () => {
+    const file = els.bubbleImgInput.files[0];
+    els.bubbleImgInput.value = '';
+    const page = currentPage();
+    const r = selectedRegion(page);
+    if (!file || !r) return;
+    try {
+      const url = await fileToDataUrl(file);
+      const img = await loadImage(url);
+      r.image = url;
+      r._img = img;
+      drawBase(page);
+      renderOverlays(page);
+      renderBubbleList(page);
+      syncEditorMeta(page);
+      toggleButtons();
+      toast('ใส่รูปในกล่องแล้ว');
+    } catch {
+      toast('เปิดไฟล์รูปไม่สำเร็จ', true);
+    }
+  });
+  const st = state.style;
+  els.stylePreset.addEventListener('change', () => { st.preset = els.stylePreset.value; });
+  els.styleAutoTrim.addEventListener('change', () => { st.autoTrim = els.styleAutoTrim.checked; });
+  els.styleFont.addEventListener('input', () => {
+    const size = clamp(Number(els.styleFont.value) || 14, 8, 36);
+    els.styleFontVal.textContent = size + 'px';
+    const page = currentPage();
+    const r = page ? selectedRegion(page) : null;
+    if (r) {
+      // Change only the selected bubble's text size; other bubbles keep theirs.
+      r.fontSize = size;
+      updateBubbleVisual(page, r);
+      drawBase(page);
+      return;
+    }
+    // No bubble selected: put the slider back and tell the user to pick one.
+    els.styleFont.value = String(st.fontSize);
+    els.styleFontVal.textContent = st.fontSize + 'px';
+    toast('เลือกบับเบิลก่อน แล้วจึงเปลี่ยนขนาดตัวอักษรของบับเบิลนั้น');
+  });
+  els.styleTextColor.addEventListener('input', () => {
+    const color = els.styleTextColor.value.toLowerCase();
+    els.styleTextHex.textContent = color.toUpperCase();
+    const page = currentPage();
+    const r = page ? selectedRegion(page) : null;
+    if (r) {
+      // Change only the selected bubble. Other bubbles keep their own colour.
+      r.color = color;
+      const el = els.overlay.querySelector(`.bubble[data-id="${r.id}"] .bubble-edit`);
+      if (el) el.style.color = color;
+      drawBase(page);
+      return;
+    }
+    st.textColor = color;
+    st.colorTouched = true;
+    toast('เลือกบับเบิลก่อน แล้วจึงเปลี่ยนสีตัวอักษรของบับเบิลนั้น');
+  });
+  els.styleBoxColor.addEventListener('input', () => {
+    const color = els.styleBoxColor.value.toLowerCase();
+    els.styleBoxHex.textContent = color.toUpperCase();
+    const page = currentPage();
+    const r = page ? selectedRegion(page) : null;
+    if (r) {
+      // Change only the selected bubble. Other bubbles keep their own colour.
+      r.fill = color;
+      drawBase(page);
+      return;
+    }
+    st.boxColor = color;
+    st.boxTouched = true;
+    toast('เลือกบับเบิลก่อน แล้วจึงเปลี่ยนสีพื้นหลังของบับเบิลนั้น');
+  });
+  els.styleOpacity.addEventListener('input', () => {
+    const page = currentPage();
+    const r = page ? selectedRegion(page) : null;
+    const v = clamp(Number(els.styleOpacity.value) || 0, 0, 100);
+    els.styleOpacityVal.textContent = v + '%';
+    if (r) {
+      r.opacity = v;
+    } else {
+      st.opacity = v;
+    }
+    drawBase(page);
+  });
+  els.styleOutline.addEventListener('change', () => {
+    st.outline = els.styleOutline.checked;
+    applyOverlayFonts(currentPage());
+    const cp = currentPage();
+    if (cp) drawBase(cp);
+  });
+  els.styleStrokeColor.addEventListener('input', () => {
+    st.strokeColor = els.styleStrokeColor.value.toLowerCase();
+    els.styleStrokeHex.textContent = st.strokeColor.toUpperCase();
+    applyOverlayFonts(currentPage());
+    const cp = currentPage();
+    if (cp) drawBase(cp);
+  });
+
+  els.bubbleImgClearBtn.addEventListener('click', () => {
+    const page = currentPage();
+    const r = selectedRegion(page);
+    if (!r) return;
+    r.image = null;
+    r._img = null;
+    drawBase(page);
+    renderOverlays(page);
+    renderBubbleList(page);
+    syncEditorMeta(page);
+    toggleButtons();
+  });
+
+  els.showOriginal.addEventListener('change', () => setShowOriginal(els.showOriginal.checked));
+
+  els.langSelect.addEventListener('change', () => {
+    state.lang = els.langSelect.value;
+    applyOverlayFonts(currentPage());
+    const cp = currentPage();
+    if (cp) drawBase(cp);
+  });
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => applyOverlayFonts(currentPage()));
+    ro.observe(els.stage);
+  } else {
+    window.addEventListener('resize', () => applyOverlayFonts(currentPage()));
+  }
+}
+
+/* =========================================================
+   Project home
+   ========================================================= */
+
+const ICON_IMG = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5-8 8"/></svg>';
+const ICON_PAGES = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg>';
+const ICON_CLOCK = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+
+function formatThaiDate(ts) {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear() + 543}`;
+}
+
+function renderRoute() {
+  els.homeView.hidden = state.view !== 'home';
+  els.chaptersView.hidden = state.view !== 'chapters';
+  els.shell.hidden = state.view !== 'workspace';
+}
+
+function renderHome() {
+  els.projectCount.textContent = String(state.projects.length);
+  els.projectEmpty.hidden = state.projects.length > 0;
+  els.projectGrid.innerHTML = '';
+  state.projects.forEach((p) => {
+    const card = document.createElement('div');
+    card.className = 'project-card';
+    card.tabIndex = 0;
+    card.dataset.id = p.id;
+
+    const icon = document.createElement('div');
+    icon.className = 'pc-icon';
+    icon.innerHTML = ICON_IMG;
+
+    const name = document.createElement('div');
+    name.className = 'pc-name';
+    name.textContent = p.name;
+    name.title = p.name;
+
+    const divider = document.createElement('div');
+    divider.className = 'pc-divider';
+
+    const meta = document.createElement('div');
+    meta.className = 'pc-meta';
+    const pages = document.createElement('span');
+    pages.className = 'pc-meta-item';
+    pages.innerHTML = ICON_PAGES;
+    const chapterCount = (p.chapters || []).length;
+    const pageCount = (p.chapters || []).reduce((sum, c) => sum + c.pages.length, 0);
+    pages.append(`${chapterCount} ตอน · ${pageCount} หน้า`);
+    const date = document.createElement('span');
+    date.className = 'pc-meta-item';
+    date.innerHTML = ICON_CLOCK;
+    date.append(formatThaiDate(p.createdAt));
+    meta.append(pages, date);
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'icon-btn pc-del';
+    del.textContent = '×';
+    del.title = 'ลบโปรเจกต์นี้';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      deleteProject(p.id);
+    });
+
+    card.append(icon, name, divider, meta, del);
+    card.addEventListener('click', () => openProject(p.id));
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openProject(p.id);
+      }
+    });
+    els.projectGrid.append(card);
+  });
+}
+
+function openProjectModal() {
+  els.projectNameInput.value = '';
+  els.projectModal.hidden = false;
+  setTimeout(() => els.projectNameInput.focus(), 20);
+}
+
+function closeProjectModal() {
+  els.projectModal.hidden = true;
+}
+
+function createProject() {
+  const name = els.projectNameInput.value.trim() || `เรื่องที่ ${state.projects.length + 1}`;
+  const project = { id: uid(), name, createdAt: Date.now(), chapters: [], glossary: [] };
+  state.projects.unshift(project);
+  closeProjectModal();
+  openProject(project.id);
+}
+
+function deleteProject(id) {
+  const idx = state.projects.findIndex((p) => p.id === id);
+  if (idx < 0) return;
+  const [project] = state.projects.splice(idx, 1);
+  if (project) {
+    (project.chapters || []).forEach((c) => c.pages.forEach((p) => URL.revokeObjectURL(p.src)));
+  }
+  renderHome();
+}
+
+// Open a project: show its chapter (episode) list first.
+function openProject(id) {
+  const project = state.projects.find((p) => p.id === id);
+  if (!project) return;
+  stopCleanMode();
+  state.currentProjectId = id;
+  state.currentChapterId = null;
+  state.pages = [];
+  state.currentId = null;
+  state.selectedId = null;
+  state.showOriginal = false;
+  state.view = 'chapters';
+  els.exportMenu.hidden = true;
+  renderRoute();
+  renderChapters();
+  setTimeout(() => els.chapterNameInput.focus(), 30);
+}
+
+function renderChapters() {
+  const project = currentProject();
+  if (!project) return;
+  const chapters = project.chapters || [];
+  els.chaptersProjectName.textContent = project.name;
+  els.chaptersCountLabel.textContent = String(chapters.length);
+  els.chapterEmpty.hidden = chapters.length > 0;
+  els.chapterGrid.innerHTML = '';
+  chapters.forEach((ch, i) => {
+    const card = document.createElement('div');
+    card.className = 'chapter-card';
+    card.tabIndex = 0;
+    card.dataset.id = ch.id;
+
+    const num = document.createElement('div');
+    num.className = 'cc-num';
+    num.textContent = String(i + 1);
+
+    const body = document.createElement('div');
+    body.className = 'cc-body';
+    const name = document.createElement('div');
+    name.className = 'cc-name';
+    name.textContent = ch.name;
+    name.title = ch.name;
+    const meta = document.createElement('div');
+    meta.className = 'cc-meta';
+    meta.innerHTML = ICON_PAGES;
+    meta.append(`${ch.pages.length} หน้า`);
+    meta.insertAdjacentHTML('beforeend', ICON_CLOCK);
+    meta.append(formatThaiDate(ch.createdAt));
+    body.append(name, meta);
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'icon-btn pc-del';
+    del.textContent = '×';
+    del.title = 'ลบตอนนี้';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      deleteChapter(ch.id);
+    });
+
+    card.append(num, body, del);
+    card.addEventListener('click', () => openChapter(ch.id));
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openChapter(ch.id);
+      }
+    });
+    els.chapterGrid.append(card);
+  });
+}
+
+function createChapter() {
+  const project = currentProject();
+  if (!project) return;
+  if (!Array.isArray(project.chapters)) project.chapters = [];
+  const name = els.chapterNameInput.value.trim() || `ตอนที่ ${project.chapters.length + 1}`;
+  const chapter = { id: uid(), name, createdAt: Date.now(), pages: [] };
+  project.chapters.push(chapter);
+  els.chapterNameInput.value = '';
+  openChapter(chapter.id);
+  toast(`สร้าง "${name}" แล้ว — อัปโหลดหน้ามังงะเพื่อเริ่มแปล`);
+}
+
+function deleteChapter(id) {
+  const project = currentProject();
+  if (!project) return;
+  const idx = (project.chapters || []).findIndex((c) => c.id === id);
+  if (idx < 0) return;
+  const [chapter] = project.chapters.splice(idx, 1);
+  if (chapter) chapter.pages.forEach((p) => URL.revokeObjectURL(p.src));
+  renderChapters();
+}
+
+function openChapter(id) {
+  const project = currentProject();
+  const chapter = project && (project.chapters || []).find((c) => c.id === id);
+  if (!chapter) return;
+  state.currentChapterId = id;
+  state.view = 'workspace';
+  state.pages = chapter.pages;
+  state.currentId = state.pages[0]?.id || null;
+  state.showOriginal = false;
+  state.selectedId = null;
+  els.exportMenu.hidden = true;
+  els.termForm.hidden = true;
+  renderRoute();
+  renderAll();
+  renderMemory();
+  renderGlossary();
+}
+
+// Back from the editor: return to the chapter list of the same project.
+function leaveChapter() {
+  if (state.view !== 'workspace') return;
+  stopCleanMode();
+  state.view = 'chapters';
+  state.currentChapterId = null;
+  state.pages = [];
+  state.currentId = null;
+  state.selectedId = null;
+  state.showOriginal = false;
+  els.exportMenu.hidden = true;
+  renderRoute();
+  renderChapters();
+}
+
+function goHome() {
+  stopCleanMode();
+  state.view = 'home';
+  state.currentProjectId = null;
+  state.currentChapterId = null;
+  state.pages = [];
+  state.currentId = null;
+  state.selectedId = null;
+  state.showOriginal = false;
+  els.exportMenu.hidden = true;
+  renderRoute();
+  renderHome();
+  renderAll();
+}
+
+async function init() {
+  bindEvents();
+  try {
+    const res = await fetch('/api/config');
+    if (res.ok) state.config = await res.json();
+  } catch {}
+  try {
+    const res = await fetch('/api/settings');
+    if (res.ok) state.settings = await res.json();
+  } catch {}
+  renderConfig();
+  renderHome();
+  renderRoute();
+  renderAll();
+}
+
+init();

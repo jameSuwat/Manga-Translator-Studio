@@ -1,0 +1,18 @@
+{
+  "name": "manga-translator",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted manga page translator: upload a page, AI finds bubbles, translates to Thai, erase + re-letter, edit, download.",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@fontsource/kanit": "^6.0.1",
+    "@fontsource/mali": "^6.0.1",
+    "@fontsource/noto-serif-thai": "^6.0.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "jszip": "^3.10.1"
+  }
+}
