@@ -1,3 +1,5 @@
+import { peelFill, fillInpaint, dilateMask } from './clean-engine.js';
+
 const FONT_STACK = '"Noto Sans Thai", "Leelawadee UI", "Sarabun", "Segoe UI", Tahoma, sans-serif';
 const FONT_STACKS = {
   sans: FONT_STACK,
@@ -943,88 +945,20 @@ function boxCenter(b) {
   return [b.x + b.w / 2, b.y + b.h / 2];
 }
 
-// Inward "peel" fill: masked pixels are filled layer by layer from the known
-// pixels around them, then smoothed inside, so the colours of the artwork
-// continue naturally into the erased area (no flat smear).
-function peelFill(R, G, B, mask, w, h, rounds = 4) {
-  const n = w * h;
-  const known = new Uint8Array(n);
-  let remaining = 0;
-  for (let i = 0; i < n; i++) {
-    if (mask[i]) remaining++;
-    else known[i] = 1;
-  }
-  if (!remaining) return;
-  const maxPasses = w + h;
-  for (let pass = 0; pass < maxPasses && remaining > 0; pass++) {
-    const fills = [];
-    for (let y = 0; y < h; y++) {
-      const row = y * w;
-      for (let x = 0; x < w; x++) {
-        const i = row + x;
-        if (known[i]) continue;
-        let sr = 0;
-        let sg = 0;
-        let sb = 0;
-        let cnt = 0;
-        const add = (xx, yy, weight) => {
-          const j = yy * w + xx;
-          if (!known[j]) return;
-          sr += R[j] * weight;
-          sg += G[j] * weight;
-          sb += B[j] * weight;
-          cnt += weight;
-        };
-        if (x > 0) add(x - 1, y, 2);
-        if (x < w - 1) add(x + 1, y, 2);
-        if (y > 0) add(x, y - 1, 2);
-        if (y < h - 1) add(x, y + 1, 2);
-        if (x > 0 && y > 0) add(x - 1, y - 1, 1);
-        if (x < w - 1 && y > 0) add(x + 1, y - 1, 1);
-        if (x > 0 && y < h - 1) add(x - 1, y + 1, 1);
-        if (x < w - 1 && y < h - 1) add(x + 1, y + 1, 1);
-        if (cnt) fills.push([i, sr / cnt, sg / cnt, sb / cnt]);
-      }
-    }
-    if (!fills.length) break;
-    for (const f of fills) {
-      const i = f[0];
-      R[i] = f[1];
-      G[i] = f[2];
-      B[i] = f[3];
-      known[i] = 1;
-      remaining--;
-    }
-  }
-  // Smooth the filled pixels so the layers blend into each other.
-  const tmpR = new Float32Array(n);
-  const tmpG = new Float32Array(n);
-  const tmpB = new Float32Array(n);
-  for (let p = 0; p < rounds; p++) {
-    tmpR.set(R);
-    tmpG.set(G);
-    tmpB.set(B);
-    for (let y = 1; y < h - 1; y++) {
-      const row = y * w;
-      for (let x = 1; x < w - 1; x++) {
-        const i = row + x;
-        if (!mask[i]) continue;
-        R[i] = (tmpR[i] * 4 + tmpR[i - 1] + tmpR[i + 1] + tmpR[i - w] + tmpR[i + w]) / 8;
-        G[i] = (tmpG[i] * 4 + tmpG[i - 1] + tmpG[i + 1] + tmpG[i - w] + tmpG[i + w]) / 8;
-        B[i] = (tmpB[i] * 4 + tmpB[i - 1] + tmpB[i + 1] + tmpB[i - w] + tmpB[i + w]) / 8;
-      }
-    }
-  }
-}
-
-function inpaintRegion(ctx, r) {
+function inpaintRegion(ctx, r, srcCanvas = null) {
   try {
     const W = ctx.canvas.width;
     const H = ctx.canvas.height;
     // Glowing letters, SFX and floating captions sit on artwork with a wide
     // halo, so erase a wider area and pull a bigger margin of art around it.
     const glowLike = Boolean(r.glow) || r.kind === 'sfx' || r.kind === 'sign';
-    const pad = Math.max(glowLike ? 10 : 4, Math.round(Math.min(r.box.w, r.box.h) * (glowLike ? 0.3 : 0.06)));
+    const strength = clamp(Number(state.clean.strength) || 50, 0, 100);
+    const extraDil = Math.round(((strength - 50) / 50) * 2);
+    const dil = Math.max(1, (glowLike ? Math.max(5, Math.min(10, Math.round(Math.min(r.box.w, r.box.h) * 0.05))) : 2) + extraDil);
+    // The colour-mask search reaches 6 px outside the box and the mask then
+    // grows by `dil` px, so the window needs that margin plus 2 px of known
+    // artwork for edge mode to see what continues into the erased area.
+    const pad = Math.max(glowLike ? 10 : 4, Math.round(Math.min(r.box.w, r.box.h) * (glowLike ? 0.3 : 0.06)), 8 + dil);
     const [rcx, rcy] = boxCenter(r.box);
     const rot = Number(r.rot) || 0;
     const grow = Math.max(glowLike ? 2 : 1, Math.min(r.box.w, r.box.h) * (glowLike ? 0.09 : 0.01));
@@ -1051,11 +985,15 @@ function inpaintRegion(ctx, r) {
     const w = x1 - x0 + 1;
     const h = y1 - y0 + 1;
     if (w < 5 || h < 5) return;
-    const img = ctx.getImageData(x0, y0, w, h);
+    // Sample the background from the original artwork when it is available,
+    // so cleaning the same page again starts from the same pixels (no quality
+    // loss from cleaning an already-cleaned canvas).
+    const srcCtx = srcCanvas && srcCanvas !== ctx.canvas ? srcCanvas.getContext('2d', { willReadFrequently: true }) : ctx;
+    const img = srcCtx.getImageData(x0, y0, w, h);
     const d = img.data;
     const poly = polyPage.map(([x, y]) => [x - x0, y - y0]);
 
-    const mask = new Uint8Array(w * h);
+    let mask = new Uint8Array(w * h);
     let masked = 0;
     // Collect every colour the original letters can have, so the mask follows
     // the letter shapes instead of covering the whole bubble at once.
@@ -1120,25 +1058,10 @@ function inpaintRegion(ctx, r) {
     if (!masked) return;
     // Grow the mask a little to swallow anti-aliased edges and glow halos.
     // The strength slider adds or removes a few extra pixels around letters.
-    const strength = clamp(Number(state.clean.strength) || 50, 0, 100);
-    const extraDil = Math.round(((strength - 50) / 50) * 2);
-    const dil = Math.max(1, (glowLike ? Math.max(5, Math.min(10, Math.round(Math.min(r.box.w, r.box.h) * 0.05))) : 2) + extraDil);
-    for (let k = 0; k < dil; k++) {
-      const src = mask.slice();
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          if (!src[y * w + x]) continue;
-          for (let dy = -1; dy <= 1; dy++) {
-            const yy = y + dy;
-            if (yy < 0 || yy >= h) continue;
-            for (let dx = -1; dx <= 1; dx++) {
-              const xx = x + dx;
-              if (xx >= 0 && xx < w) mask[yy * w + xx] = 1;
-            }
-          }
-        }
-      }
-    }
+    // Two-buffer dilation instead of copying the mask on every pass.
+    mask = dilateMask(mask, w, h, dil);
+    masked = 0;
+    for (let i = 0; i < mask.length; i++) if (mask[i]) masked++;
 
     const n = w * h;
     const R = new Float32Array(n);
@@ -1176,13 +1099,21 @@ function inpaintRegion(ctx, r) {
     // Remember the cleaned result, so a moved or resized bubble keeps the same
     // cleaned background instead of a flat colour patch.
     const curRot = Number(r.rot) || 0;
-    if (!r.moved && !r._noPatch && (!r._patch || r._patchRot !== curRot)) {
+    const modeKey = state.clean.mode + ':' + strength;
+    if (!r.moved && !r._noPatch && (!r._patch || r._patchRot !== curRot || r._patchModeKey !== modeKey)) {
       capturePatch(ctx, r, mask, x0, y0, w, h);
       r._patchRot = curRot;
+      r._patchModeKey = modeKey;
     }
-  } catch {
-    // If anything goes wrong (huge region, tainted canvas), fall back to fill.
-    fillErase(ctx, r);
+  } catch (err) {
+    // Never paint a flat polygon over the artwork when inpainting fails: try
+    // a local diffusion repair on the box, and if that fails too leave the
+    // original pixels untouched.
+    try { inpaintRect(ctx, r.box, srcCanvas); } catch {}
+    if (!inpaintRegion._warned) {
+      inpaintRegion._warned = true;
+      console.warn('inpaintRegion: ใช้การซ่อมพื้นแบบแพร่สีแทน (ไม่ได้ทาสีทับทั้งรูปทรง)', err);
+    }
   }
 }
 
@@ -1287,14 +1218,23 @@ function shiftGhost(g, dy) {
 // Manual clean for a rectangle the user draws on the page. If the area is one
 // solid colour (text left inside a bubble) it is filled with that colour;
 // otherwise the surrounding artwork is diffused inward so leftover text blends.
-function inpaintRect(ctx, box) {
+function inpaintRect(ctx, box, srcCanvas = null) {
   try {
     const W = ctx.canvas.width;
     const H = ctx.canvas.height;
-    const bx0 = clamp(Math.floor(box.x), 0, W - 1);
-    const by0 = clamp(Math.floor(box.y), 0, H - 1);
-    const bx1 = clamp(Math.ceil(box.x + box.w) - 1, 0, W - 1);
-    const by1 = clamp(Math.ceil(box.y + box.h) - 1, 0, H - 1);
+    let bx0 = clamp(Math.floor(box.x), 0, W - 1);
+    let by0 = clamp(Math.floor(box.y), 0, H - 1);
+    let bx1 = clamp(Math.ceil(box.x + box.w) - 1, 0, W - 1);
+    let by1 = clamp(Math.ceil(box.y + box.h) - 1, 0, H - 1);
+    const stStrength = clamp(Number(state.clean.strength) || 0, 0, 100);
+    // Higher strength grows the repaired area a little beyond the box line.
+    const grow = Math.round(clamp(stStrength - 50, 0, 50) / 25);
+    if (grow) {
+      bx0 = clamp(bx0 - grow, 0, W - 1);
+      by0 = clamp(by0 - grow, 0, H - 1);
+      bx1 = clamp(bx1 + grow, 0, W - 1);
+      by1 = clamp(by1 + grow, 0, H - 1);
+    }
     const rw = bx1 - bx0 + 1;
     const rh = by1 - by0 + 1;
     if (rw < 3 || rh < 3) return;
@@ -1305,7 +1245,8 @@ function inpaintRect(ctx, box) {
     const y1 = clamp(by1 + pad, 0, H - 1);
     const w = x1 - x0 + 1;
     const h = y1 - y0 + 1;
-    const img = ctx.getImageData(x0, y0, w, h);
+    const srcCtx = srcCanvas && srcCanvas !== ctx.canvas ? srcCanvas.getContext('2d', { willReadFrequently: true }) : ctx;
+    const img = srcCtx.getImageData(x0, y0, w, h);
     const d = img.data;
     const rx = bx0 - x0;
     const ry = by0 - y0;
@@ -1384,20 +1325,12 @@ function inpaintRect(ctx, box) {
       }
     }
     ctx.putImageData(img, x0, y0);
-  } catch {
-    // Fallback: cover the box with the dominant border colour.
-    const W = ctx.canvas.width;
-    const H = ctx.canvas.height;
-    const bx0 = clamp(Math.floor(box.x), 0, W - 1);
-    const by0 = clamp(Math.floor(box.y), 0, H - 1);
-    const bx1 = clamp(Math.ceil(box.x + box.w) - 1, 0, W - 1);
-    const by1 = clamp(Math.ceil(box.y + box.h) - 1, 0, H - 1);
-    const rw = bx1 - bx0 + 1;
-    const rh = by1 - by0 + 1;
-    if (rw < 1 || rh < 1) return;
-    const d = ctx.getImageData(bx0, by0, 1, 1).data;
-    ctx.fillStyle = rgbToHex(d[0], d[1], d[2]);
-    ctx.fillRect(bx0, by0, rw, rh);
+  } catch (err) {
+    // No flat paint fallback: leave the artwork untouched and report it.
+    if (!inpaintRect._warned) {
+      inpaintRect._warned = true;
+      console.warn('inpaintRect: ซ่อมพื้นไม่สำเร็จ จึงคงภาพต้นฉบับบริเวณนั้นไว้', err);
+    }
   }
 }
 
@@ -1788,7 +1721,7 @@ function recleanRegion(page, r, silent = false) {
   }
 }
 
-function cleanRegion(ctx, r) {
+function cleanRegion(ctx, r, srcCanvas = null) {
   const place = r.place || 'auto';
   if (place === 'none') return; // keep the original artwork, text is drawn on top
   if (r.moved && place === 'auto' && (r.shapeStyle || 'auto') === 'auto' && r._patch && !state.style.boxTouched) {
@@ -1813,7 +1746,16 @@ function cleanRegion(ctx, r) {
     return;
   }
   if (r.artBg && !r.moved && !state.style.boxTouched && bubblePoly(r)) {
-    inpaintRegion(ctx, r);
+    // Reuse the cleaned background captured for this bubble when nothing
+    // changed (same box, rotation, mode and strength) instead of running the
+    // inpaint again on every redraw.
+    const p = r._patch;
+    const sameBox = Boolean(p && p.box && p.box.x === r.box.x && p.box.y === r.box.y && p.box.w === r.box.w && p.box.h === r.box.h);
+    if (sameBox && r._patchModeKey === state.clean.mode + ':' + state.clean.strength && r._patchRot === (Number(r.rot) || 0)) {
+      drawPatch(ctx, r);
+      return;
+    }
+    inpaintRegion(ctx, r, srcCanvas);
     return;
   }
   fillErase(ctx, r);
@@ -1856,15 +1798,19 @@ function drawBase(page) {
   ctx.clearRect(0, 0, page.width, page.height);
   ctx.drawImage(artSource(page), 0, 0);
   if (state.showOriginal) return;
+  // Build the canvas of the untouched original page only when something needs
+  // cleaning, and let the repair read its colours from that original art.
+  let origSrc = null;
+  const origCanvas = () => (origSrc || (origSrc = getSrcCanvas(page)));
   for (const r of page.regions) {
     if (!r.visible || !hasContent(r)) continue;
-    cleanRegion(ctx, r);
+    cleanRegion(ctx, r, origCanvas());
   }
-  for (const c of page.cleans || []) inpaintRect(ctx, c.box);
+  for (const c of page.cleans || []) inpaintRect(ctx, c.box, origCanvas());
   // Foreign bubbles that overflow into this page (cross-page) are baked here,
   // since this page's own text is handled by the live overlay.
   const foreign = foreignRegionsFor(page);
-  for (const r of foreign) cleanRegion(ctx, r);
+  for (const r of foreign) cleanRegion(ctx, r, origCanvas());
   for (const r of foreign) {
     if (!r.visible || !r.image || !r._img) continue;
     const iw = r._img.naturalWidth || 1;
@@ -2367,10 +2313,12 @@ function paintPage(ctx, page, forExport = false, opts = {}) {
     }
   }
 
+  let origSrc = null;
+  const origCanvas = () => (origSrc || (origSrc = getSrcCanvas(page)));
   for (const r of renderRegions) {
-    cleanRegion(ctx, r);
+    cleanRegion(ctx, r, origCanvas());
   }
-  for (const c of page.cleans || []) inpaintRect(ctx, c.box);
+  for (const c of page.cleans || []) inpaintRect(ctx, c.box, origCanvas());
   if (!withText) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -5424,236 +5372,6 @@ const CLEAN_MODE_LABELS = {
   adaptive: 'Adaptive Inpainting',
 };
 
-// Gaussian elimination for a 3x3 system (used for the gradient plane fit).
-function solve3(A, b) {
-  const M = A.map((row, i) => [...row, b[i]]);
-  for (let col = 0; col < 3; col++) {
-    let piv = col;
-    for (let r = col + 1; r < 3; r++) if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
-    if (Math.abs(M[piv][col]) < 1e-9) return null;
-    if (piv !== col) { const t = M[piv]; M[piv] = M[col]; M[col] = t; }
-    for (let r = col + 1; r < 3; r++) {
-      const f = M[r][col] / M[col][col];
-      for (let c = col; c < 4; c++) M[r][c] -= f * M[col][c];
-    }
-  }
-  const x = [0, 0, 0];
-  for (let r = 2; r >= 0; r--) {
-    let s = M[r][3];
-    for (let c = r + 1; c < 3; c++) s -= M[r][c] * x[c];
-    x[r] = s / M[r][r];
-  }
-  return x;
-}
-
-// Known pixels within 2 px of the mask: the colours that surround the area.
-function ringSamples(R, G, B, mask, w, h) {
-  const samples = [];
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const i = y * w + x;
-      if (mask[i]) continue;
-      let near = false;
-      for (let dy = -2; dy <= 2 && !near; dy += 2) {
-        const yy = y + dy;
-        if (yy < 0 || yy >= h) continue;
-        for (let dx = -2; dx <= 2; dx += 2) {
-          const xx = x + dx;
-          if (xx < 0 || xx >= w) continue;
-          if (mask[yy * w + xx]) { near = true; break; }
-        }
-      }
-      if (!near) continue;
-      samples.push([x, y, R[i], G[i], B[i]]);
-    }
-  }
-  return samples;
-}
-
-// Measure the ring around the mask: mean colour, spread (std) and how well a
-// linear colour plane fits (for gradient backgrounds).
-function analyzeRing(R, G, B, mask, w, h) {
-  const samples = ringSamples(R, G, B, mask, w, h);
-  if (!samples.length) return null;
-  const stride = Math.max(1, Math.floor(samples.length / 4000));
-  let sr = 0, sg = 0, sb = 0, cnt = 0, mx = 0, my = 0;
-  for (let k = 0; k < samples.length; k += stride) {
-    const s = samples[k];
-    sr += s[2]; sg += s[3]; sb += s[4]; mx += s[0]; my += s[1]; cnt++;
-  }
-  const mr = sr / cnt, mg = sg / cnt, mb = sb / cnt;
-  mx /= cnt;
-  my /= cnt;
-  let vr = 0;
-  for (let k = 0; k < samples.length; k += stride) {
-    const s = samples[k];
-    const dr = s[2] - mr, dg = s[3] - mg, db = s[4] - mb;
-    vr += (dr * dr + dg * dg + db * db) / 3;
-  }
-  const std = Math.sqrt(vr / cnt);
-  let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
-  const s1 = [0, 0, 0], sX = [0, 0, 0], sY = [0, 0, 0];
-  for (let k = 0; k < samples.length; k += stride) {
-    const s = samples[k];
-    const x = s[0] - mx;
-    const y = s[1] - my;
-    sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y;
-    const vals = [s[2], s[3], s[4]];
-    for (let c = 0; c < 3; c++) { s1[c] += vals[c]; sX[c] += vals[c] * x; sY[c] += vals[c] * y; }
-  }
-  const A = [[cnt, sx, sy], [sx, sxx, sxy], [sy, sxy, syy]];
-  const plane = [null, null, null];
-  let resid = Infinity;
-  for (let c = 0; c < 3; c++) {
-    const sol = solve3(A, [s1[c], sX[c], sY[c]]);
-    if (!sol) { plane[0] = null; break; }
-    plane[c] = sol;
-  }
-  if (plane[0]) {
-    let er = 0;
-    for (let k = 0; k < samples.length; k += stride) {
-      const s = samples[k];
-      const x = s[0] - mx;
-      const y = s[1] - my;
-      for (let c = 0; c < 3; c++) {
-        const p = plane[c][0] + plane[c][1] * x + plane[c][2] * y;
-        const d = (c === 0 ? s[2] : c === 1 ? s[3] : s[4]) - p;
-        er += (d * d) / 3;
-      }
-    }
-    resid = Math.sqrt(er / cnt);
-  }
-  return { mean: [mr, mg, mb], std, plane, resid, mx, my };
-}
-
-// Directional interpolation for Edge Preservation: every masked pixel takes the
-// colour that continues the nearest known pixels along its row and column, so
-// straight linework and panel borders keep their shape instead of smearing.
-function directionalFill(R, G, B, mask, w, h) {
-  const n = w * h;
-  const filled = new Uint8Array(n);
-  const acc = new Float32Array(n * 3), accN = new Float32Array(n);
-  const add = (i, r, g, b, weight) => { acc[i * 3] += r * weight; acc[i * 3 + 1] += g * weight; acc[i * 3 + 2] += b * weight; accN[i] += weight; };
-  // Horizontal sweeps.
-  for (let y = 0; y < h; y++) {
-    let x = 0;
-    while (x < w) {
-      if (!mask[y * w + x]) { x++; continue; }
-      const x0 = x;
-      let x1 = x;
-      while (x1 < w && mask[y * w + x1]) x1++;
-      const a = x0 - 1;
-      const b = x1;
-      const hasA = a >= 0;
-      const hasB = b < w;
-      if (hasA || hasB) {
-        for (let k = x0; k < x1; k++) {
-          const i = y * w + k;
-          const t = (k - x0 + 1) / (x1 - x0 + 1);
-          if (hasA && hasB) {
-            const ja = y * w + a, jb = y * w + b;
-            add(i, R[ja] + (R[jb] - R[ja]) * t, G[ja] + (G[jb] - G[ja]) * t, B[ja] + (B[jb] - B[ja]) * t, 2);
-          } else if (hasA) { const j = y * w + a; add(i, R[j], G[j], B[j], 2); }
-          else { const j = y * w + b; add(i, R[j], G[j], B[j], 2); }
-        }
-      }
-      x = x1;
-    }
-  }
-  // Vertical sweeps.
-  for (let x = 0; x < w; x++) {
-    let y = 0;
-    while (y < h) {
-      if (!mask[y * w + x]) { y++; continue; }
-      const y0 = y;
-      let y1 = y;
-      while (y1 < h && mask[y1 * w + x]) y1++;
-      const a = y0 - 1;
-      const b = y1;
-      const hasA = a >= 0;
-      const hasB = b < h;
-      if (hasA || hasB) {
-        for (let k = y0; k < y1; k++) {
-          const i = k * w + x;
-          const t = (k - y0 + 1) / (y1 - y0 + 1);
-          if (hasA && hasB) {
-            const ja = a * w + x, jb = b * w + x;
-            add(i, R[ja] + (R[jb] - R[ja]) * t, G[ja] + (G[jb] - G[ja]) * t, B[ja] + (B[jb] - B[ja]) * t, 1);
-          } else if (hasA) { const j = a * w + x; add(i, R[j], G[j], B[j], 1); }
-          else { const j = b * w + x; add(i, R[j], G[j], B[j], 1); }
-        }
-      }
-      y = y1;
-    }
-  }
-  for (let i = 0; i < n; i++) {
-    if (!mask[i] || !accN[i]) continue;
-    R[i] = acc[i * 3] / accN[i];
-    G[i] = acc[i * 3 + 1] / accN[i];
-    B[i] = acc[i * 3 + 2] / accN[i];
-    filled[i] = 1;
-  }
-  return filled;
-}
-
-// Fill every masked pixel in R/G/B using the chosen cleaning mode.
-//   auto / adaptive : choose from the background around the mask
-//   flat            : one solid colour (flat bubbles)
-//   gradient        : fitted linear colour plane (gradient backgrounds)
-//   texture         : inward peel diffusion (peelFill) for patterned artwork
-//   edge            : directional interpolation, keeps lines and borders sharp
-function fillInpaint(R, G, B, mask, w, h, mode = 'auto', strength = 50, baseRounds = 4) {
-  try {
-    const m = ['auto', 'flat', 'gradient', 'texture', 'edge', 'adaptive'].includes(mode) ? mode : 'auto';
-    const st = analyzeRing(R, G, B, mask, w, h);
-    if (!st) return;
-    let use = m;
-    if (m === 'auto' || m === 'adaptive') {
-      if (st.std < 9) use = 'flat';
-      else if (st.plane[0] && st.resid < 9) use = 'gradient';
-      else if (m === 'adaptive') use = st.std < 28 ? 'edge' : 'texture';
-      else use = 'texture';
-    }
-    const n = w * h;
-    const s = clamp(Number(strength) || 50, 0, 100);
-    if (use === 'flat') {
-      for (let i = 0; i < n; i++) {
-        if (!mask[i]) continue;
-        R[i] = st.mean[0]; G[i] = st.mean[1]; B[i] = st.mean[2];
-      }
-      return;
-    }
-    if (use === 'gradient' && st.plane[0]) {
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          const i = y * w + x;
-          if (!mask[i]) continue;
-          const dx = x - st.mx;
-          const dy = y - st.my;
-          R[i] = clamp(st.plane[0][0] + st.plane[0][1] * dx + st.plane[0][2] * dy, 0, 255);
-          G[i] = clamp(st.plane[1][0] + st.plane[1][1] * dx + st.plane[1][2] * dy, 0, 255);
-          B[i] = clamp(st.plane[2][0] + st.plane[2][1] * dx + st.plane[2][2] * dy, 0, 255);
-        }
-      }
-      return;
-    }
-    if (use === 'edge') {
-      const m2 = Uint8Array.from(mask);
-      const filled = directionalFill(R, G, B, mask, w, h);
-      for (let i = 0; i < n; i++) if (filled[i]) m2[i] = 0;
-      peelFill(R, G, B, m2, w, h, 2);
-      return;
-    }
-    // texture (and gradient fallback): inward peel diffusion. The strength
-    // slider adds smoothing rounds for a softer blend.
-    const rounds = Math.max(1, Math.round((Number(baseRounds) || 4) + s / 25));
-    peelFill(R, G, B, mask, w, h, rounds);
-  } catch {
-    // Never let an inpaint error break the page: fall back to plain diffusion.
-    try { peelFill(R, G, B, mask, w, h, 2); } catch {}
-  }
-}
-
 // Manual Mask cleaning: erase the painted mask on the page artwork. The page
 // is processed in 512 px tiles with a 24 px margin, one tile at a time, so a
 // very tall webtoon page does not need one huge pixel buffer.
@@ -5668,20 +5386,41 @@ async function applyMaskClean(page, maskCanvas, onProgress, isCancelled) {
     return c;
   })();
   const mctx = maskCanvas.getContext('2d', { willReadFrequently: true });
-  const mdata = mctx.getImageData(0, 0, W, H).data;
-  let minX = W, minY = H, maxX = -1, maxY = -1, count = 0;
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
-      if (mdata[(y * W + x) * 4 + 3] > 128) {
+
+  // Scan the mask alpha in strips (no full-page ImageData at once, so tall
+  // webtoon pages stay light on memory) to find the area that was painted.
+  let minX = W;
+  let minY = H;
+  let maxX = -1;
+  let maxY = -1;
+  let count = 0;
+  const STRIP = 256;
+  for (let sy = 0; sy < H; sy += STRIP) {
+    const sh = Math.min(STRIP, H - sy);
+    const strip = mctx.getImageData(0, sy, W, sh).data;
+    for (let y = 0; y < sh; y++) {
+      const row = y * W * 4;
+      for (let x = 0; x < W; x++) {
+        if (strip[row + x * 4 + 3] <= 128) continue;
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
+        const yy = sy + y;
+        if (yy < minY) minY = yy;
+        if (yy > maxY) maxY = yy;
         count++;
       }
     }
   }
   if (!count) return { ok: false, error: 'ยังไม่ได้ระบาย Mask บนภาพ' };
+
+  // Strength controls how far the painted mask grows before repairing (0-5 px).
+  const strength = clamp(Number(state.clean.strength) || 0, 0, 100);
+  const dil = Math.round(strength / 20);
+  minX = Math.max(0, minX - dil);
+  minY = Math.max(0, minY - dil);
+  maxX = Math.min(W - 1, maxX + dil);
+  maxY = Math.min(H - 1, maxY + dil);
+
   const out = document.createElement('canvas');
   out.width = W;
   out.height = H;
@@ -5698,47 +5437,68 @@ async function applyMaskClean(page, maskCanvas, onProgress, isCancelled) {
       if (jobCancelled() || (isCancelled && isCancelled())) return { ok: false, cancelled: true };
       const cx0 = minX + tx * TILE;
       const cy0 = minY + ty * TILE;
+      const cx1 = Math.min(W - 1, cx0 + TILE - 1);
+      const cy1 = Math.min(H - 1, cy0 + TILE - 1);
       const x0 = Math.max(0, cx0 - pad);
       const y0 = Math.max(0, cy0 - pad);
-      const x1 = Math.min(W - 1, cx0 + TILE - 1 + pad);
-      const y1 = Math.min(H - 1, cy0 + TILE - 1 + pad);
+      const x1 = Math.min(W - 1, cx1 + pad);
+      const y1 = Math.min(H - 1, cy1 + pad);
       const w = x1 - x0 + 1;
       const h = y1 - y0 + 1;
-      const img = octx.getImageData(x0, y0, w, h);
-      const d = img.data;
-      const mask = new Uint8Array(w * h);
+      // The mask is read for the whole padded window, so masked pixels in the
+      // margin are never used as colour sources (that used to bleed old text
+      // ink into the repair). Only the tile core is written back.
+      const mimg = mctx.getImageData(x0, y0, w, h).data;
+      let mask = new Uint8Array(w * h);
       let mc = 0;
-      for (let y = 0; y < h; y++) {
-        const yy = y0 + y;
-        if (yy < cy0 || yy >= cy0 + TILE) continue;
-        for (let x = 0; x < w; x++) {
-          const xx = x0 + x;
-          if (xx < cx0 || xx >= cx0 + TILE) continue;
-          if (mdata[(yy * W + xx) * 4 + 3] > 128) { mask[y * w + x] = 1; mc++; }
-        }
+      for (let i = 0; i < w * h; i++) {
+        if (mimg[i * 4 + 3] > 128) { mask[i] = 1; mc++; }
+      }
+      if (mc && dil) {
+        mask = dilateMask(mask, w, h, dil);
+        mc = 0;
+        for (let i = 0; i < mask.length; i++) if (mask[i]) mc++;
       }
       if (mc) {
+        const img = octx.getImageData(x0, y0, w, h);
+        const d = img.data;
         const n = w * h;
-        const R = new Float32Array(n), G = new Float32Array(n), B = new Float32Array(n);
-        let sr = 0, sg = 0, sb = 0, cnt = 0;
+        const R = new Float32Array(n);
+        const G = new Float32Array(n);
+        const B = new Float32Array(n);
+        let sr = 0;
+        let sg = 0;
+        let sb = 0;
+        let cnt = 0;
         for (let i = 0; i < n; i++) {
           const j = i * 4;
           if (!mask[i]) { sr += d[j]; sg += d[j + 1]; sb += d[j + 2]; cnt++; }
         }
-        const ar = cnt ? sr / cnt : 128, ag = cnt ? sg / cnt : 128, ab = cnt ? sb / cnt : 128;
+        const ar = cnt ? sr / cnt : 128;
+        const ag = cnt ? sg / cnt : 128;
+        const ab = cnt ? sb / cnt : 128;
         for (let i = 0; i < n; i++) {
           const j = i * 4;
           if (mask[i]) { R[i] = ar; G[i] = ag; B[i] = ab; }
           else { R[i] = d[j]; G[i] = d[j + 1]; B[i] = d[j + 2]; }
         }
-        fillInpaint(R, G, B, mask, w, h, state.clean.mode, state.clean.strength);
-        for (let i = 0; i < n; i++) {
-          if (!mask[i]) continue;
-          const j = i * 4;
-          d[j] = Math.round(clamp(R[i], 0, 255));
-          d[j + 1] = Math.round(clamp(G[i], 0, 255));
-          d[j + 2] = Math.round(clamp(B[i], 0, 255));
-          d[j + 3] = 255;
+        fillInpaint(R, G, B, mask, w, h, state.clean.mode, strength);
+        // Write back the tile core only; margin pixels stay as they were.
+        const rx0 = cx0 - x0;
+        const ry0 = cy0 - y0;
+        const rx1 = cx1 - x0;
+        const ry1 = cy1 - y0;
+        for (let y = ry0; y <= ry1; y++) {
+          const row = y * w;
+          for (let x = rx0; x <= rx1; x++) {
+            const i = row + x;
+            if (!mask[i]) continue;
+            const j = i * 4;
+            d[j] = Math.round(clamp(R[i], 0, 255));
+            d[j + 1] = Math.round(clamp(G[i], 0, 255));
+            d[j + 2] = Math.round(clamp(B[i], 0, 255));
+            d[j + 3] = 255;
+          }
         }
         octx.putImageData(img, x0, y0);
       }
@@ -5774,7 +5534,10 @@ function revertClean(page) {
     toast('ไม่มีภาพก่อนคลีนให้คืนค่า', true);
     return;
   }
-  page.imgClean = page.cleanHistory.pop() || null;
+  const prev = page.cleanHistory.pop();
+  // When the history is empty again the artwork is back to the original
+  // page.img, so drop imgClean completely (status goes back to not-cleaned).
+  page.imgClean = page.cleanHistory.length ? (prev || null) : null;
   refreshAfterArt();
   drawBase(page);
   renderCleanPanel();
