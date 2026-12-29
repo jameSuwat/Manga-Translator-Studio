@@ -5649,6 +5649,10 @@ const maskEd = {
   spaceDown: false,
   layer: null,
   cancelApply: false,
+  // Phase 3.1: track whether an Apply is running, so the close button can stay
+  // enabled (to cancel) without tearing down the editor mid-run.
+  applying: false,
+  closeRequested: false,
 };
 
 function maskZoomFitValue(page) {
@@ -5778,6 +5782,14 @@ function maskOpen() {
 }
 
 function maskClose() {
+  // While an Apply is running, the close button only requests a cancel; the
+  // modal and its mask layer stay alive until the run finishes safely.
+  if (maskEd.applying) {
+    maskEd.cancelApply = true;
+    maskEd.closeRequested = true;
+    setMaskInfo('กำลังยกเลิก... (รอสักครู่)');
+    return;
+  }
   maskEd.cancelApply = true;
   maskEd.drawing = null;
   maskEd.panStart = null;
@@ -5786,6 +5798,7 @@ function maskClose() {
   maskEd.layer = null;
   maskEd.strokes = [];
   maskEd.redo = [];
+  maskEd.closeRequested = false;
 }
 
 /* =========================================================
@@ -6067,19 +6080,27 @@ function bindExtraEvents() {
     els.maskApplyBtn.addEventListener('click', async () => {
       const page = currentPage();
       if (!page || !maskEd.layer || maskEd.pageId !== page.id) return;
+      // Do not start a second Apply while one is still running.
+      if (maskEd.applying) return;
       if (!maskEd.strokes.length) {
         toast('ยังไม่ได้ระบาย Mask บนภาพ', true);
         return;
       }
+      maskEd.applying = true;
+      maskEd.closeRequested = false;
       maskEd.cancelApply = false;
       els.maskApplyBtn.disabled = true;
-      els.maskCloseBtn.disabled = true;
+      // Keep the close button enabled so the user can cancel by clicking it.
+      els.maskCloseBtn.disabled = false;
       setMaskInfo('กำลังคลีนตาม Mask... 0%');
       const res = await applyMaskClean(page, maskEd.layer, (frac) => {
+        // Stop updating the UI once the user has asked to cancel.
+        if (maskEd.cancelApply) return;
         const pct = Math.round(frac * 100);
         els.maskApplyBtn.textContent = `กำลังคลีน ${pct}%`;
         setMaskInfo(`กำลังคลีนตาม Mask... ${pct}% · กดปิดเพื่อยกเลิกได้`);
       }, () => maskEd.cancelApply);
+      maskEd.applying = false;
       els.maskApplyBtn.disabled = false;
       els.maskCloseBtn.disabled = false;
       els.maskApplyBtn.textContent = 'Apply Cleaning';
@@ -6087,6 +6108,11 @@ function bindExtraEvents() {
         if (res?.cancelled) {
           setMaskInfo('ยกเลิกการคลีนแล้ว');
           toast('ยกเลิกการคลีนแล้ว');
+          // Close the editor now if the user asked to close during the run.
+          if (maskEd.closeRequested) {
+            maskEd.closeRequested = false;
+            maskClose();
+          }
         } else {
           setMaskInfo(res?.error || 'คลีนไม่สำเร็จ');
           toast(res?.error || 'คลีนไม่สำเร็จ', true);
