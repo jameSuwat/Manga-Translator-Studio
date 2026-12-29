@@ -49,9 +49,9 @@
 
   <div id="setupBanner" class="banner" hidden>
     <div>
-      <strong>ยังไม่ได้ใส่ API key</strong> — กดปุ่ม <b>ตั้งค่า AI</b> ด้านบนขวาเพื่อเพิ่มคีย์
+      <strong>ยังไม่ได้ใส่ API key</strong> — <span id="bannerHelp">กดปุ่ม <b>ตั้งค่า AI</b> ด้านบนขวาเพื่อเพิ่มคีย์
       (ขอคีย์ฟรีได้ที่ <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>)
-      หรือจะใส่ <code>AI_API_KEY</code> ในไฟล์ <code>.env</code> แล้วรีสตาร์ตเซิร์ฟเวอร์ก็ได้ โมเดลที่ใช้อยู่: <code id="bannerModel"></code>
+      หรือจะใส่ <code>AI_API_KEY</code> ในไฟล์ <code>.env</code> แล้วรีสตาร์ตเซิร์ฟเวอร์ก็ได้</span> โมเดลที่ใช้อยู่: <code id="bannerModel"></code>
       <button id="bannerSettingsBtn" class="banner-btn" type="button">เปิดการตั้งค่า</button>
     </div>
   </div>
@@ -453,7 +453,7 @@
         <h3 id="settingsTitle">ตั้งค่า AI</h3>
         <button id="settingsCloseBtn" class="icon-btn" type="button" title="ปิด">×</button>
       </div>
-      <p class="sm-note">คีย์ถูกเก็บไว้ในเครื่องที่ไฟล์ <code>data/settings.json</code> ไม่ได้ส่งไปที่อื่น · เซิร์ฟเวอร์: <code id="settingsBaseUrl"></code></p>
+      <p class="sm-note" id="settingsNote">คีย์ถูกเก็บไว้ในเครื่องที่ไฟล์ <code>data/settings.json</code> ไม่ได้ส่งไปที่อื่น · เซิร์ฟเวอร์: <code id="settingsBaseUrl"></code></p>
 
       <section class="sm-section">
         <h4>คีย์ API <span id="keyCount" class="bl-tag">0 คีย์</span></h4>
@@ -463,7 +463,7 @@
           <span>สลับคีย์อัตโนมัติ</span>
         </label>
         <small class="sm-hint">เปิด = กระจายงานไปทุกคีย์ และถ้าคีย์หนึ่งโควตาหมดจะสลับไปคีย์ถัดไปให้เอง (ปิด = ใช้คีย์ที่เลือกไว้ก่อน แล้วค่อยสลับเมื่อคีย์มีปัญหา)</small>
-        <div class="key-add">
+        <div class="key-add" id="keyAddRow">
           <input id="keyLabelInput" type="text" maxlength="40" placeholder="ชื่อคีย์ เช่น บัญชี 1" autocomplete="off">
           <input id="keyValueInput" type="password" maxlength="300" placeholder="วางคีย์ API (AIza...)" autocomplete="off">
           <button id="addKeyBtn" class="btn grad sm-save" type="button">เพิ่มคีย์</button>
@@ -474,7 +474,7 @@
         <h4>โมเดล <span id="modelSource" class="bl-tag" hidden></span></h4>
         <select id="modelSelect" class="sm-input"></select>
         <input id="modelInput" class="sm-input" type="text" maxlength="100" placeholder="พิมพ์ชื่อโมเดลเอง เช่น gemini-3.8-flash" autocomplete="off" hidden>
-        <small class="sm-hint">เลือกจากรายการ หรือเลือก "กำหนดเอง" เพื่อพิมพ์ชื่อโมเดลเอง · ค่าเริ่มต้นในไฟล์ .env: <span id="envModelLabel"></span></small>
+        <small class="sm-hint" id="modelHint">เลือกจากรายการ หรือเลือก "กำหนดเอง" เพื่อพิมพ์ชื่อโมเดลเอง · ค่าเริ่มต้นในไฟล์ .env: <span id="envModelLabel"></span></small>
       </section>
 
       <div class="sm-actions">

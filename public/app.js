@@ -95,6 +95,7 @@ const els = {
   keyValueInput: $('#keyValueInput'),
   addKeyBtn: $('#addKeyBtn'),
   modelSelect: $('#modelSelect'),
+  modelHint: $('#modelHint'),
   modelInput: $('#modelInput'),
   modelSource: $('#modelSource'),
   envModelLabel: $('#envModelLabel'),
@@ -1430,6 +1431,28 @@ function planChunks(page) {
   return chunks;
 }
 
+// JPEG data URL kept under `maxChars` so the request stays inside the Vercel
+// Function body limit (about 4.5 MB). Quality drops first, then the size.
+function jpegUnderLimit(canvas, maxChars = 3200000) {
+  let c = canvas;
+  let url = '';
+  for (let attempt = 0; attempt < 6; attempt++) {
+    for (let q = 0.9; q >= 0.55; q -= 0.1) {
+      url = c.toDataURL('image/jpeg', q);
+      if (url.length <= maxChars) return url;
+    }
+    const nc = document.createElement('canvas');
+    nc.width = Math.max(1, Math.round(c.width * 0.8));
+    nc.height = Math.max(1, Math.round(c.height * 0.8));
+    const xctx = nc.getContext('2d');
+    xctx.fillStyle = '#ffffff';
+    xctx.fillRect(0, 0, nc.width, nc.height);
+    xctx.drawImage(c, 0, 0, nc.width, nc.height);
+    c = nc;
+  }
+  return url;
+}
+
 function chunkToDataUrl(page, chunk) {
   const c = document.createElement('canvas');
   const scale = Math.min(1, 1600 / Math.max(chunk.w, chunk.h));
@@ -1439,7 +1462,7 @@ function chunkToDataUrl(page, chunk) {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, c.width, c.height);
   ctx.drawImage(page.img, chunk.x, chunk.y, chunk.w, chunk.h, 0, 0, c.width, c.height);
-  return c.toDataURL('image/jpeg', 0.9);
+  return jpegUnderLimit(c);
 }
 
 function mapRegion(raw, chunk, page) {
@@ -3078,7 +3101,7 @@ function cropBoxDataUrl(page, box) {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, c.width, c.height);
   ctx.drawImage(page.img, sx, sy, sw, sh, 0, 0, c.width, c.height);
-  return c.toDataURL('image/jpeg', 0.92);
+  return jpegUnderLimit(c);
 }
 
 async function translatePickedBox(page, box) {
@@ -4328,6 +4351,15 @@ function renderConfig() {
   const configured = Boolean(cfg?.configured);
   els.setupBanner.hidden = configured;
   if (cfg?.model) els.bannerModel.textContent = cfg.model;
+  if (els.bannerHelp) {
+    els.bannerHelp.innerHTML = cfg?.serverless
+      ? 'เพิ่ม Environment Variable ชื่อ <code>AI_API_KEY</code> (และ <code>AI_MODEL</code> ถ้าต้องการ) ในโปรเจกต์ Vercel แล้ว Redeploy'
+      : 'กดปุ่ม <b>ตั้งค่า AI</b> ด้านบนขวาเพื่อเพิ่มคีย์ (ขอคีย์ฟรีได้ที่ <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>) หรือจะใส่ <code>AI_API_KEY</code> ในไฟล์ <code>.env</code> แล้วรีสตาร์ตเซิร์ฟเวอร์ก็ได้';
+  }
+  if (state.settings && cfg?.serverless) {
+    state.settings.serverless = true;
+    state.settings.manageKeys = false;
+  }
 }
 
 /* =========================================================
@@ -4390,6 +4422,27 @@ function closeSettings() {
 function renderSettings() {
   const s = state.settings;
   if (!s) return;
+  // On Vercel the key lives only in Environment Variables: hide the key editor.
+  const manage = s.manageKeys !== false;
+  if (els.keyAddRow) els.keyAddRow.hidden = !manage;
+  const firstSec = els.settingsModal ? els.settingsModal.querySelector('.sm-section') : null;
+  if (firstSec) firstSec.querySelectorAll('.switch-row, .sm-hint').forEach((el) => { el.hidden = !manage; });
+  if (els.settingsNote) {
+    const base = escapeHtml(s.baseUrl || '');
+    els.settingsNote.innerHTML = manage
+      ? `คีย์ถูกเก็บไว้ในเครื่องที่ไฟล์ <code>data/settings.json</code> ไม่ได้ส่งไปที่อื่น · เซิร์ฟเวอร์: <code>${base}</code>`
+      : `คีย์ถูกเก็บไว้ใน Environment Variables ของ Vercel (<code>AI_API_KEY</code>) เท่านั้น ไม่ส่งไปที่เบราว์เซอร์ และแก้จากหน้านี้ไม่ได้ · เซิร์ฟเวอร์: <code>${base}</code>`;
+  }
+  // On Vercel the model also comes from Environment Variables only: the
+  // model picker cannot be saved, so lock it and say why.
+  els.modelSelect.disabled = !manage;
+  els.modelInput.disabled = !manage;
+  if (els.modelHint) {
+    els.modelHint.innerHTML = manage
+      ? 'เลือกจากรายการ หรือเลือก "กำหนดเอง" เพื่อพิมพ์ชื่อโมเดลเอง · ค่าเริ่มต้นในไฟล์ .env: <span id="envModelLabel"></span>'
+      : 'เวอร์ชันออนไลน์เลือกโมเดลจากหน้านี้ไม่ได้ — ตั้งค่า <code>AI_MODEL</code> ใน Environment Variables ของ Vercel แล้ว Redeploy · ค่าเริ่มต้น: <span id="envModelLabel"></span>';
+    els.envModelLabel = $('#envModelLabel');
+  }
   els.keyCount.textContent = `${s.keys.length} คีย์`;
   els.settingsBaseUrl.textContent = s.baseUrl || '';
   els.rotateKeys.checked = Boolean(s.rotate);
@@ -4639,6 +4692,7 @@ function bindEvents() {
     if (e.key === 'Enter') { e.preventDefault(); addKey(); }
   });
   els.modelSelect.addEventListener('change', () => {
+    if (state.settings && state.settings.manageKeys === false) return;
     if (els.modelSelect.value === '__custom__') {
       els.modelInput.hidden = false;
       els.modelInput.value = state.settings?.model || '';
@@ -4649,6 +4703,7 @@ function bindEvents() {
     updateSettings({ model: els.modelSelect.value });
   });
   els.modelInput.addEventListener('change', () => {
+    if (state.settings && state.settings.manageKeys === false) return;
     const value = els.modelInput.value.trim();
     updateSettings({ model: value });
   });

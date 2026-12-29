@@ -5,3 +5,6 @@ data/
 
 .cloud-attachments/
 .freebuff/
+
+public/vendor/
+.vercel/

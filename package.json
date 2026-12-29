@@ -3,9 +3,12 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Self-hosted manga page translator: upload a page, AI finds bubbles, translates to Thai, erase + re-letter, edit, download.",
+  "description": "Manga / manhwa translator studio: upload pages, AI finds bubbles and translates to Thai, browser-side clean engine with mask editor, before/after preview, export PNG/ZIP/long image. Runs locally or on Vercel.",
   "scripts": {
-    "start": "node server.js"
+    "build": "node scripts/build-vendor.mjs",
+    "prestart": "node scripts/build-vendor.mjs",
+    "start": "node server.js",
+    "vercel-build": "node scripts/build-vendor.mjs"
   },
   "dependencies": {
     "@fontsource/kanit": "^6.0.1",
