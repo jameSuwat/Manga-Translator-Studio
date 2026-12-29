@@ -112,6 +112,12 @@
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>
           </button>
           <button id="mergeNextBtn" class="btn ghost wb-merge" type="button" title="รวมหน้านี้กับหน้าถัดไปเป็นภาพยาวภาพเดียว (กล่องข้อความของทั้งสองหน้าจะอยู่ต่อกัน)">รวมกับหน้าถัดไป</button>
+          <button id="undoBtn" class="round-btn" type="button" title="Undo — ย้อนกลับการแก้ไขล่าสุด (Ctrl+Z)" disabled>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 010 10h-3"/></svg>
+          </button>
+          <button id="redoBtn" class="round-btn" type="button" title="Redo — ทำซ้ำการแก้ไขที่เพิ่งย้อน (Ctrl+Y)" disabled>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14l5-5-5-5"/><path d="M20 9H9a5 5 0 000 10h3"/></svg>
+          </button>
           <div class="zoom-box" role="group" aria-label="ย่อขยาย">
             <button id="zoomOut" type="button" title="ย่อ">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6"/></svg>
@@ -130,6 +136,12 @@
             แสดงแบบต้นฉบับ
           </label>
         </div>
+      </div>
+
+      <div id="jobBar" class="job-bar" hidden>
+        <span id="jobLabel" class="job-label">กำลังทำงาน...</span>
+        <div class="job-track"><div id="jobFill" class="job-fill"></div></div>
+        <button id="jobCancelBtn" class="btn ghost job-cancel" type="button">ยกเลิก</button>
       </div>
 
       <section class="viewer">
@@ -179,9 +191,11 @@
               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
             </button>
             <div id="exportMenu" class="export-menu" hidden>
-              <div class="export-group">ภาพเดี่ยว (PNG ทีละภาพ)</div>
+              <div class="export-group">ภาพเดี่ยว (PNG ความละเอียดต้นฉบับ)</div>
               <button id="exportPngBtn" type="button">หน้านี้ (PNG)</button>
-              <button id="downloadAllBtn" type="button" disabled>ทุกหน้า (ZIP ของ PNG)</button>
+              <button id="downloadAllBtn" type="button" disabled>หน้าที่เลือก (ZIP ของ PNG)</button>
+              <label class="export-check"><input id="exportTextChk" type="checkbox" checked> ใส่ข้อความแปล (ปิด = ภาพคลีนอย่างเดียว)</label>
+              <div id="exportPageList" class="export-pages"></div>
               <div class="export-group">เว็บตูน</div>
               <button id="exportLongBtn" type="button" disabled>ทั้งเรื่องเป็นภาพยาวต่อกัน (PNG)</button>
             </div>
@@ -194,6 +208,7 @@
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 01-8 8H5l-2 2V12a8 8 0 018-8h2a8 8 0 018 8z"/></svg>
           กล่องแปล<br><span>(<b id="boxTabCount">0</b>)</span>
         </button>
+        <button class="tab" type="button" data-tab="clean" role="tab">คลีน</button>
         <button class="tab" type="button" data-tab="memory" role="tab">ความจำ</button>
         <button class="tab" type="button" data-tab="glossary" role="tab">คำศัพท์</button>
         <button class="tab" type="button" data-tab="style" role="tab">สไตล์</button>
@@ -304,6 +319,40 @@
             </div>
           </div>
           <div id="bubbleList" class="bubble-list"></div>
+        </div>
+        <div class="tabpane clean-pane" data-pane="clean" hidden>
+          <div class="tip-box">
+            <span class="tip-ico">i</span>
+            ระบบคลีนทำงานในเบราว์เซอร์ทั้งหมด ไม่เรียก AI และไม่เสียค่า API · เลือกโหมดให้เหมาะกับพื้นหลัง หรือเปิด Mask Editor เพื่อระบายส่วนที่ต้องการลบเอง
+          </div>
+          <div class="scard">
+            <label class="scard-label" for="cleanModeSel">โหมดคลีน (Browser Cleaning Engine)</label>
+            <select id="cleanModeSel" class="sselect">
+              <option value="auto">อัตโนมัติ (เลือกตามพื้นหลัง)</option>
+              <option value="flat">Flat Color Fill — พื้นสีเรียบ</option>
+              <option value="gradient">Gradient Fill — พื้นไล่เฉดสี</option>
+              <option value="texture">Texture Inpainting — พื้นลวดลาย</option>
+              <option value="edge">Edge Preservation — รักษาเส้นวาด</option>
+              <option value="adaptive">Adaptive Inpainting — ปรับตามพื้นที่</option>
+            </select>
+            <small>โหมดนี้ใช้กับกล่องข้อความ (ที่ AI บอกว่าอยู่บนภาพ) และManual Clean / Mask Editor</small>
+          </div>
+          <div class="srange">
+            <div class="srange-head"><span>ความเข้มของการลบ:</span><output id="cleanStrengthVal">50</output></div>
+            <input id="cleanStrength" type="range" min="0" max="100" step="1" value="50">
+          </div>
+          <div class="pane-row">
+            <button id="openMaskBtn" class="btn ghost" type="button" title="ระบาย Mask บริเวณที่ต้องการลบเอง">เปิด Mask Editor</button>
+            <button id="openCompareBtn" class="btn ghost" type="button" title="เทียบภาพต้นฉบับกับภาพหลังคลีนและแปล">ก่อน / หลัง</button>
+          </div>
+          <div class="pane-row">
+            <button id="recleanPageBtn" class="btn ghost" type="button" title="คลีนกล่องทุกใบในหน้าด้วยโหมดที่เลือก">เริ่มคลีนหน้าใหม่</button>
+            <button id="revertCleanBtn" class="btn ghost" type="button" title="คืนภาพก่อนถูกคลีนด้วย Mask Editor">คืนค่าภาพก่อนคลีน</button>
+          </div>
+          <div class="scard">
+            <div class="mem-head"><strong>สถานะการประมวลผลแต่ละหน้า</strong><span class="bl-tag" id="cleanPageCount">0 หน้า</span></div>
+            <div id="cleanPageList" class="clean-page-list"></div>
+          </div>
         </div>
         <div class="tabpane" data-pane="memory" hidden>
           <div class="tip-box">
@@ -443,6 +492,83 @@
       <div class="modal-actions">
         <button id="projectCancelBtn" class="btn" type="button">ยกเลิก</button>
         <button id="projectCreateBtn" class="btn grad" type="button">สร้างโปรเจกต์</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="maskModal" class="modal-backdrop" hidden>
+    <div class="modal mask-modal" role="dialog" aria-modal="true" aria-labelledby="maskTitle">
+      <div class="sm-head">
+        <h3 id="maskTitle">Mask Editor — ระบายส่วนที่ต้องการลบเอง</h3>
+        <button id="maskCloseBtn" class="icon-btn" type="button" title="ปิด">×</button>
+      </div>
+      <div class="mask-toolbar">
+        <div class="mask-group">
+          <button id="maskBrushBtn" class="btn ghost active" type="button">แปรงระบาย</button>
+          <button id="maskEraserBtn" class="btn ghost" type="button">ยางลบ</button>
+          <button id="maskPanBtn" class="btn ghost" type="button" title="ลากเพื่อเลื่อนภาพ (หรือกด Space ค้างแล้วลาก)">เลื่อนภาพ (Pan)</button>
+        </div>
+        <label class="mask-range">ขนาดหัวแปรง <input id="maskSize" type="range" min="4" max="160" step="1" value="24"><output id="maskSizeVal">24</output></label>
+        <label class="mask-range">ความแข็ง <input id="maskHard" type="range" min="0" max="100" step="1" value="85"><output id="maskHardVal">85</output></label>
+        <label class="mask-range">โหมดคลีน
+          <select id="maskMode">
+            <option value="auto">อัตโนมัติ</option>
+            <option value="flat">Flat Color Fill</option>
+            <option value="gradient">Gradient Fill</option>
+            <option value="texture">Texture Inpainting</option>
+            <option value="edge">Edge Preservation</option>
+            <option value="adaptive">Adaptive</option>
+          </select>
+        </label>
+        <div class="mask-group">
+          <button id="maskUndoBtn" class="btn ghost" type="button" disabled>Undo</button>
+          <button id="maskRedoBtn" class="btn ghost" type="button" disabled>Redo</button>
+          <button id="maskClearBtn" class="btn ghost" type="button">Clear Mask</button>
+          <button id="maskPreviewBtn" class="btn ghost active" type="button">ซ่อน Mask</button>
+        </div>
+        <div class="mask-group">
+          <button id="maskZoomOut" class="btn ghost" type="button">−</button>
+          <span id="maskZoomLabel" class="mask-zoom-label">100%</span>
+          <button id="maskZoomIn" class="btn ghost" type="button">＋</button>
+          <button id="maskZoomFit" class="btn ghost" type="button">พอดีจอ</button>
+        </div>
+      </div>
+      <div id="maskViewport" class="mask-viewport">
+        <canvas id="maskCanvas"></canvas>
+      </div>
+      <div class="mask-actions">
+        <span id="maskInfo" class="mask-info">ระบายสีแดงทับข้อความที่ต้องการลบ แล้วกด Apply Cleaning</span>
+        <button id="maskCancelBtn" class="btn" type="button">ปิด</button>
+        <button id="maskApplyBtn" class="btn grad" type="button">Apply Cleaning</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="compareModal" class="modal-backdrop" hidden>
+    <div class="modal compare-modal" role="dialog" aria-modal="true" aria-labelledby="compareTitle">
+      <div class="sm-head">
+        <h3 id="compareTitle">Before / After Preview — ก่อนและหลังคลีน</h3>
+        <button id="compareCloseBtn" class="icon-btn" type="button" title="ปิด">×</button>
+      </div>
+      <div class="compare-toolbar">
+        <label>โหมด
+          <select id="compareMode">
+            <option value="split">แบ่งจอเทียบ (Slider)</option>
+            <option value="side">วางข้างกัน</option>
+            <option value="before">ต้นฉบับ</option>
+            <option value="after">หลังคลีน + ข้อความแปล</option>
+          </select>
+        </label>
+        <label class="compare-slider">ตำแหน่งแบ่ง <input id="compareSlider" type="range" min="0" max="100" value="50"></label>
+        <div class="mask-group">
+          <button id="compareZoomOut" class="btn ghost" type="button">−</button>
+          <span id="compareZoomLabel" class="mask-zoom-label">100%</span>
+          <button id="compareZoomIn" class="btn ghost" type="button">＋</button>
+          <button id="compareZoomFit" class="btn ghost" type="button">พอดีจอ</button>
+        </div>
+      </div>
+      <div id="compareViewport" class="compare-viewport">
+        <canvas id="compareCanvas"></canvas>
       </div>
     </div>
   </div>

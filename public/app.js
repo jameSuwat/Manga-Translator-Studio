@@ -45,6 +45,11 @@ const state = {
   pickColor: false,
   cleanMode: false,
   pickTextMode: false,
+  // Browser cleaning engine settings (no API cost).
+  clean: { mode: 'auto', strength: 50 },
+  exportSel: null,
+  exportText: true,
+  job: null,
   style: {
     preset: 'auto',
     autoTrim: true,
@@ -185,6 +190,59 @@ const els = {
   stage: $('#stage'),
   canvas: null,
   overlay: null,
+  jobBar: $('#jobBar'),
+  jobLabel: $('#jobLabel'),
+  jobFill: $('#jobFill'),
+  jobCancelBtn: $('#jobCancelBtn'),
+  undoBtn: $('#undoBtn'),
+  redoBtn: $('#redoBtn'),
+  bannerHelp: $('#bannerHelp'),
+  cleanModeSel: $('#cleanModeSel'),
+  cleanStrength: $('#cleanStrength'),
+  cleanStrengthVal: $('#cleanStrengthVal'),
+  openMaskBtn: $('#openMaskBtn'),
+  openCompareBtn: $('#openCompareBtn'),
+  recleanPageBtn: $('#recleanPageBtn'),
+  revertCleanBtn: $('#revertCleanBtn'),
+  cleanPageList: $('#cleanPageList'),
+  cleanPageCount: $('#cleanPageCount'),
+  exportTextChk: $('#exportTextChk'),
+  exportPageList: $('#exportPageList'),
+  settingsNote: $('#settingsNote'),
+  keyAddRow: $('#keyAddRow'),
+  maskModal: $('#maskModal'),
+  maskCanvas: $('#maskCanvas'),
+  maskViewport: $('#maskViewport'),
+  maskBrushBtn: $('#maskBrushBtn'),
+  maskEraserBtn: $('#maskEraserBtn'),
+  maskPanBtn: $('#maskPanBtn'),
+  maskSize: $('#maskSize'),
+  maskSizeVal: $('#maskSizeVal'),
+  maskHard: $('#maskHard'),
+  maskHardVal: $('#maskHardVal'),
+  maskMode: $('#maskMode'),
+  maskUndoBtn: $('#maskUndoBtn'),
+  maskRedoBtn: $('#maskRedoBtn'),
+  maskClearBtn: $('#maskClearBtn'),
+  maskPreviewBtn: $('#maskPreviewBtn'),
+  maskZoomIn: $('#maskZoomIn'),
+  maskZoomOut: $('#maskZoomOut'),
+  maskZoomFit: $('#maskZoomFit'),
+  maskZoomLabel: $('#maskZoomLabel'),
+  maskCloseBtn: $('#maskCloseBtn'),
+  maskCancelBtn: $('#maskCancelBtn'),
+  maskApplyBtn: $('#maskApplyBtn'),
+  maskInfo: $('#maskInfo'),
+  compareModal: $('#compareModal'),
+  compareCanvas: $('#compareCanvas'),
+  compareViewport: $('#compareViewport'),
+  compareMode: $('#compareMode'),
+  compareSlider: $('#compareSlider'),
+  compareZoomIn: $('#compareZoomIn'),
+  compareZoomOut: $('#compareZoomOut'),
+  compareZoomFit: $('#compareZoomFit'),
+  compareZoomLabel: $('#compareZoomLabel'),
+  compareCloseBtn: $('#compareCloseBtn'),
   toast: $('#toast'),
   tabs: [...document.querySelectorAll('.tab')],
   panes: [...document.querySelectorAll('.tabpane')],
@@ -1035,7 +1093,7 @@ function inpaintRegion(ctx, r) {
         let m = false;
         // Effects (glow / SFX / signs) also mask only the letter-colour
         // pixels, same as normal bubbles.
-        const tol = 55;
+        const tol = Math.round(40 + (Number(state.clean.strength) || 50) * 0.3);
         if (inPoly) {
           const j = (y * w + x) * 4;
           if (nearAny(j, tol)) m = true;
@@ -1060,7 +1118,10 @@ function inpaintRegion(ctx, r) {
     }
     if (!masked) return;
     // Grow the mask a little to swallow anti-aliased edges and glow halos.
-    const dil = glowLike ? Math.max(5, Math.min(10, Math.round(Math.min(r.box.w, r.box.h) * 0.05))) : 2;
+    // The strength slider adds or removes a few extra pixels around letters.
+    const strength = clamp(Number(state.clean.strength) || 50, 0, 100);
+    const extraDil = Math.round(((strength - 50) / 50) * 2);
+    const dil = Math.max(1, (glowLike ? Math.max(5, Math.min(10, Math.round(Math.min(r.box.w, r.box.h) * 0.05))) : 2) + extraDil);
     for (let k = 0; k < dil; k++) {
       const src = mask.slice();
       for (let y = 0; y < h; y++) {
@@ -1099,7 +1160,9 @@ function inpaintRegion(ctx, r) {
       if (mask[i]) { R[i] = ar; G[i] = ag; B[i] = ab; }
       else { R[i] = d[j]; G[i] = d[j + 1]; B[i] = d[j + 2]; }
     }
-    peelFill(R, G, B, mask, w, h, glowLike ? 7 : 4);
+    // Fill the erased pixels with the mode picked in the Cleaning settings
+    // (auto / flat / gradient / texture / edge / adaptive).
+    fillInpaint(R, G, B, mask, w, h, state.clean.mode, strength, glowLike ? 7 : 4);
     for (let i = 0; i < n; i++) {
       if (!mask[i]) continue;
       const j = i * 4;
@@ -1275,7 +1338,8 @@ function inpaintRect(ctx, box) {
     }
     let best = null;
     for (const e of buckets.values()) if (!best || e.n > best.n) best = e;
-    if (best && total >= 8 && best.n / total >= 0.8) {
+    const cmode = state.clean.mode || 'auto';
+    if (best && total >= 8 && best.n / total >= 0.8 && (cmode === 'auto' || cmode === 'flat' || cmode === 'adaptive')) {
       ctx.fillStyle = rgbToHex(best.r / best.n, best.g / best.n, best.b / best.n);
       ctx.fillRect(bx0, by0, rw, rh);
       return;
@@ -1307,7 +1371,7 @@ function inpaintRect(ctx, box) {
       if (mask[i]) { R[i] = ar; G[i] = ag; B[i] = ab; }
       else { R[i] = d[j]; G[i] = d[j + 1]; B[i] = d[j + 2]; }
     }
-    peelFill(R, G, B, mask, w, h);
+    fillInpaint(R, G, B, mask, w, h, state.clean.mode, state.clean.strength);
     for (let y = ry; y < ry + rh; y++) {
       for (let x = rx; x < rx + rw; x++) {
         const i = y * w + x;
@@ -1665,7 +1729,7 @@ function fontScale() {
 // "เริ่มคลีนใหม่": clean the bubble's current position fresh from the artwork
 // around it and resample the background colour, so the colours match where the
 // bubble sits now. Every old spot stays clean.
-function recleanRegion(page, r) {
+function recleanRegion(page, r, silent = false) {
   if (!page || !r) return;
   r.ghosts = null;
   // Older regions may not have the outline in box-relative form yet; keep the
@@ -1695,7 +1759,10 @@ function recleanRegion(page, r) {
   drawBase(page);
   applyOverlayFonts(page);
   updateBubbleTools(page);
-  toast('เริ่มคลีนพื้นหลังใหม่แล้ว');
+  if (!silent) {
+    commitHistory(page);
+    toast('เริ่มคลีนพื้นหลังใหม่แล้ว');
+  }
 }
 
 function cleanRegion(ctx, r) {
@@ -1752,13 +1819,19 @@ function foreignRegionsFor(page) {
   return out;
 }
 
+// The artwork used as the base for drawing: the original page, or the page
+// after manual mask cleaning when the user applied one.
+function artSource(page) {
+  return (page && page.imgClean) || page.img;
+}
+
 function drawBase(page) {
   if (!page) return;
   const v = pageViews.get(page.id);
   if (!v) return;
   const ctx = v.canvas.getContext('2d');
   ctx.clearRect(0, 0, page.width, page.height);
-  ctx.drawImage(page.img, 0, 0);
+  ctx.drawImage(artSource(page), 0, 0);
   if (state.showOriginal) return;
   for (const r of page.regions) {
     if (!r.visible || !hasContent(r)) continue;
@@ -2240,8 +2313,9 @@ function cloneRegionShifted(r, dy) {
 // stays continuous across the seam. `forExport` forces every region to be
 // baked (used by PNG/ZIP/long-strip export); in the editor, the currently
 // edited page's bubbles are left to the live overlay instead (avoid double).
-function paintPage(ctx, page, forExport = false) {
-  ctx.drawImage(page.img, 0, 0);
+function paintPage(ctx, page, forExport = false, opts = {}) {
+  const withText = opts.text !== false;
+  ctx.drawImage(artSource(page), 0, 0);
 
   const pageIndex = state.pages.indexOf(page);
   const cumBefore = (idx) => { let h = 0; for (let i = 0; i < idx; i++) h += state.pages[i].height; return h; };
@@ -2274,6 +2348,11 @@ function paintPage(ctx, page, forExport = false) {
     cleanRegion(ctx, r);
   }
   for (const c of page.cleans || []) inpaintRect(ctx, c.box);
+  if (!withText) {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    return;
+  }
 
   for (const r of renderRegions) {
     if (!r.visible || !r.image || !r._img) continue;
@@ -2302,11 +2381,11 @@ function paintPage(ctx, page, forExport = false) {
   ctx.textBaseline = 'middle';
 }
 
-function renderPageCanvas(page) {
+function renderPageCanvas(page, opts = {}) {
   const canvas = document.createElement('canvas');
   canvas.width = page.width;
   canvas.height = page.height;
-  paintPage(canvas.getContext('2d'), page, true);
+  paintPage(canvas.getContext('2d'), page, true, opts);
   return autoTrimBottom(canvas);
 }
 
@@ -2315,17 +2394,33 @@ function exportPage(page) {
 }
 
 // One tall webtoon image: every translated page stacked top to bottom.
-function exportLongStrip() {
-  const pages = state.pages.filter((p) => p.regions.some((r) => hasContent(r)) || (p.cleans || []).length > 0);
+// Pages are rendered one at a time with a progress bar and a cancel button so
+// the browser is not overloaded by a long chapter.
+async function exportLongStrip() {
+  const pages = exportablePages();
   if (!pages.length) {
     toast('ยังไม่มีข้อความที่แปลแล้ว', true);
     return;
   }
+  jobStart(`กำลังสร้างภาพยาว (${pages.length} หน้า)`);
   try {
-    const canvases = pages.map((p) => renderPageCanvas(p));
-    const width = Math.max(...canvases.map((c) => c.width));
+    const canvases = [];
+    let width = 0;
     let totalH = 0;
-    for (const c of canvases) totalH += Math.max(1, Math.round(c.height * width / c.width));
+    for (let i = 0; i < pages.length; i++) {
+      if (jobCancelled()) {
+        toast('ยกเลิกการสร้างภาพยาวแล้ว');
+        return;
+      }
+      jobSet(`กำลังรวมภาพยาว หน้า ${i + 1}/${pages.length}`, (i / pages.length) * 60);
+      await tick(0);
+      const c = renderPageCanvas(pages[i], { text: state.exportText });
+      canvases.push(c);
+      width = Math.max(width, c.width);
+      totalH += Math.max(1, Math.round(c.height * width / c.width));
+    }
+    // Compute again with the final width so every page has the same scale.
+    totalH = canvases.reduce((s, c) => s + Math.max(1, Math.round(c.height * width / c.width)), 0);
     const MAX_H = 30000;
     const scale = totalH > MAX_H ? MAX_H / totalH : 1;
     const outW = Math.max(1, Math.round(width * scale));
@@ -2341,19 +2436,35 @@ function exportLongStrip() {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, outW, outH);
     let y = 0;
-    for (const c of canvases) {
+    for (let i = 0; i < canvases.length; i++) {
+      if (jobCancelled()) {
+        toast('ยกเลิกการสร้างภาพยาวแล้ว');
+        return;
+      }
+      const c = canvases[i];
       const h = Math.max(1, Math.round(c.height * outW / c.width));
       ctx.drawImage(c, 0, y, outW, h);
+      c.width = 0;
+      c.height = 0; // release each page bitmap after it is stitched
+      canvases[i] = null;
       y += h;
+      jobSet(`กำลังรวมภาพยาว หน้า ${i + 1}/${canvases.length}`, 60 + ((i + 1) / canvases.length) * 35);
+      await tick(0);
     }
+    jobSet('กำลังบันทึกไฟล์ภาพยาว...', 98);
+    await tick(0);
     const project = currentProject();
     const base = safeName(project?.name || 'manga');
     triggerDownload(out.toDataURL('image/png'), `${base}-${state.lang}-long.png`);
+    out.width = 0;
+    out.height = 0;
     toast(scale < 1
       ? `รวม ${pages.length} หน้าเป็นภาพยาวแล้ว (ย่อขนาดลงเพื่อให้พอดี)`
       : `รวม ${pages.length} หน้าเป็นภาพยาวแล้ว`);
   } catch (err) {
     toast('สร้างภาพยาวไม่สำเร็จ: ' + (err?.message || err), true);
+  } finally {
+    jobEnd();
   }
 }
 
@@ -2626,7 +2737,7 @@ function startPointer(e, page, region, el, mode) {
     window.removeEventListener('pointermove', onMove);
     window.removeEventListener('pointerup', onUp);
     window.removeEventListener('pointercancel', onUp);
-    if (mode === 'rotate') { drawBase(page); return; }
+    if (mode === 'rotate') { commitHistory(page); drawBase(page); return; }
     if (!region.moved) return;
     // Only drags (moves) can carry a bubble to another page; resizing stays on
     // its own page so the bubble can span the seam.
@@ -2639,6 +2750,7 @@ function startPointer(e, page, region, el, mode) {
     } else {
       drawBase(page);
     }
+    commitHistory(page);
   };
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp);
@@ -2902,6 +3014,7 @@ function startCleanDrag(e, page, overlay) {
     if (w < 6 || h < 6) return;
     if (!Array.isArray(page.cleans)) page.cleans = [];
     page.cleans.push({ id: uid(), box: { x, y, w, h } });
+    commitHistory(page);
     drawBase(page);
     renderOverlays(page);
     syncEditorMeta(page);
@@ -2975,11 +3088,15 @@ async function translatePickedBox(page, box) {
     return;
   }
   toast('กำลังอ่านข้อความและแปล...');
+  jobSet('กำลังอ่านข้อความในกรอบและแปล...', 30);
+  const ctrl = new AbortController();
+  if (state.job) state.job.ctrl = ctrl;
   let data = null;
   try {
     const res = await fetch('/api/translate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: ctrl.signal,
       body: JSON.stringify({
         image: cropBoxDataUrl(page, box),
         targetLang: state.lang,
@@ -2990,7 +3107,8 @@ async function translatePickedBox(page, box) {
     try { data = await res.json(); } catch {}
     if (!res.ok) throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
   } catch (err) {
-    toast(err?.message || 'อ่านข้อความไม่สำเร็จ', true);
+    if (err?.name === 'AbortError') toast('ยกเลิกแล้ว');
+    else toast(err?.message || 'อ่านข้อความไม่สำเร็จ', true);
     return;
   }
   const added = mergeTerms(data?.terms, state.lang);
@@ -3085,6 +3203,7 @@ async function translatePickedBox(page, box) {
     opacity: null,
   };
   page.regions.push(region);
+  commitHistory(page);
   drawBase(page);
   renderOverlays(page);
   syncEditorMeta(page);
@@ -3140,7 +3259,9 @@ function startPickTextDrag(e, page, overlay) {
     const h = Math.abs(last.y - start.y);
     if (w < 8 || h < 8) return;
     stopPickTextMode();
-    translatePickedBox(page, { x, y, w, h });
+    const ownJob = !state.job;
+    if (ownJob) { state.job = { label: 'กำลังอ่านข้อความ...', pct: 0, cancel: false, ctrl: null }; els.jobBar.hidden = false; }
+    translatePickedBox(page, { x, y, w, h }).finally(() => { if (ownJob) jobEnd(); });
   };
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp);
@@ -3192,6 +3313,7 @@ function renderOverlays(page) {
       del.addEventListener('click', (e) => {
         e.stopPropagation();
         page.cleans = page.cleans.filter((x) => x.id !== c.id);
+        commitHistory(page);
         drawBase(page);
         renderOverlays(page);
         syncEditorMeta(page);
@@ -3206,6 +3328,7 @@ function renderOverlays(page) {
 function removeRegion(page, region) {
   page.regions = page.regions.filter((r) => r.id !== region.id);
   if (state.selectedId === region.id) state.selectedId = null;
+  commitHistory(page);
   drawBase(page);
   renderOverlays(page);
   renderBubbleList(page);
@@ -3351,7 +3474,7 @@ function renderBubbleList(page) {
     origInput.placeholder = 'ข้อความในภาพ';
     origInput.value = r.original || '';
     origInput.addEventListener('focus', () => selectBubble(r.id));
-    origInput.addEventListener('input', () => { r.original = origInput.value; });
+    origInput.addEventListener('input', () => { r.original = origInput.value; scheduleHistory(page); });
     origField.append(origInput);
 
     const textField = document.createElement('label');
@@ -3370,6 +3493,7 @@ function renderBubbleList(page) {
       // Editing the full text in the sidebar replaces the styled blocks with
       // one plain block in the bubble style.
       if (Array.isArray(r.parts) && r.parts.length) r.parts = null;
+      scheduleHistory(page);
       const el = els.overlay.querySelector(`.bubble[data-id="${r.id}"]`);
       if (el) {
         const t = el.querySelector('.bubble-edit');
@@ -3718,6 +3842,8 @@ function renderEditor() {
     if (els.pickTextBtn) els.pickTextBtn.disabled = true;
     if (els.mergeNextBtn) els.mergeNextBtn.disabled = true;
     renderBubbleList(null);
+    renderCleanPanel();
+    updateUndoButtons();
     return;
   }
 
@@ -3741,6 +3867,8 @@ function renderEditor() {
   renderOverlays(page);
   syncEditorMeta(page);
   renderBubbleList(page);
+  renderCleanPanel();
+  updateUndoButtons();
   applyZoom();
 }
 
@@ -3822,6 +3950,17 @@ function mergeNextPage(page) {
   page.regions = [...page.regions, ...next.regions];
   page.cleans = [...(page.cleans || []), ...(next.cleans || [])];
   const hadContent = page.regions.length > 0 || page.cleans.length > 0;
+  // Manual mask cleaning result follows the merged artwork too.
+  if (page.imgClean || next.imgClean) {
+    const cc = document.createElement('canvas');
+    cc.width = W;
+    cc.height = H;
+    const cctx = cc.getContext('2d');
+    cctx.drawImage(artSource(page), dx1, 0);
+    cctx.drawImage(artSource(next), dx2, page.height);
+    page.imgClean = cc;
+    page.cleanHistory = [];
+  }
   page.img = cv;
   page.width = W;
   page.height = H;
@@ -3843,6 +3982,7 @@ function mergeNextPage(page) {
   state.currentId = page.id;
   state.selectedId = null;
   state.showOriginal = false;
+  commitHistory(page);
   renderAll();
   toast(`รวมกับหน้า "${next.name}" แล้ว (เหลือ ${state.pages.length} หน้า)`);
 }
@@ -3883,6 +4023,7 @@ async function loadFiles(fileList) {
       progress: '',
     };
     state.pages.push(page);
+    commitHistory(page);
     if (!firstId) firstId = page.id;
   }
   if (firstId) {
@@ -3899,28 +4040,40 @@ async function loadFiles(fileList) {
 
 async function translatePage(page) {
   if (page.status === 'translating') return;
+  const ownJob = !state.job;
+  if (ownJob) { state.job = { label: 'กำลังแปล...', pct: 0, cancel: false, ctrl: null }; els.jobBar.hidden = false; }
   page.status = 'translating';
   page.error = null;
   page.progress = '';
   syncEditorMeta(page);
   toggleButtons();
+  renderCleanPanel();
 
   let ok = false;
+  let cancelled = false;
   let newTerms = 0;
   try {
     const chunks = planChunks(page);
     const regions = [];
+    const pageIdx = state.pages.indexOf(page);
     for (let i = 0; i < chunks.length; i++) {
+      if (jobCancelled()) { cancelled = true; break; }
       const chunk = chunks[i];
+      const pct = ((i + 0.35) / chunks.length) * 100;
+      jobSet(`กำลังแปลหน้า ${pageIdx + 1}/${state.pages.length} · ${page.name}`, pct);
       page.progress = chunks.length > 1 ? `กำลังแปล ${i + 1}/${chunks.length}` : 'กำลังแปล...';
       syncEditorMeta(page);
+      renderCleanPanel();
 
       const image = chunkToDataUrl(page, chunk);
+      const ctrl = new AbortController();
+      if (state.job) state.job.ctrl = ctrl;
       let res;
       try {
         res = await fetch('/api/translate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify({
             image,
             targetLang: state.lang,
@@ -3928,7 +4081,8 @@ async function translatePage(page) {
             memory: memoryForLang(state.lang),
           }),
         });
-      } catch {
+      } catch (err) {
+        if (err?.name === 'AbortError' || jobCancelled()) { cancelled = true; break; }
         throw new Error('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้');
       }
       let data = null;
@@ -3946,16 +4100,25 @@ async function translatePage(page) {
         if (r.box.w < 6 || r.box.h < 6) continue;
         regions.push(r);
       }
+      jobSet(`กำลังแปลหน้า ${pageIdx + 1}/${state.pages.length} · ${page.name}`, ((i + 1) / chunks.length) * 100);
     }
-    page.regions = regions;
-    page.status = 'done';
-    ok = true;
+    if (cancelled) {
+      page.status = 'idle';
+      page.error = null;
+    } else {
+      page.regions = regions;
+      page.status = 'done';
+      ok = true;
+      commitHistory(page);
+    }
   } catch (err) {
     page.status = 'error';
     page.error = err?.message || String(err);
   }
   page.progress = '';
+  if (ownJob) jobEnd();
   toggleButtons();
+  renderCleanPanel();
 
   if (page.id === state.currentId) {
     if (ok) {
@@ -3967,7 +4130,9 @@ async function translatePage(page) {
   } else {
     refreshSheet(page);
   }
-  if (!ok) {
+  if (cancelled) {
+    toast('ยกเลิกการแปลแล้ว');
+  } else if (!ok) {
     toast(page.error || 'แปลไม่สำเร็จ', true);
   } else if (newTerms > 0) {
     toast(`แปลแล้ว · เก็บคำเฉพาะใหม่ ${newTerms} คำ ไว้ในความจำ`);
@@ -4002,13 +4167,22 @@ async function translateAll() {
     return;
   }
   state.translatingAll = true;
-  toggleButtons();
-  for (const page of todo) {
-    await translatePage(page);
+  jobStart(`กำลังแปลทั้งตอน (${todo.length} หน้า)`);
+  try {
+    for (let i = 0; i < todo.length; i++) {
+      if (jobCancelled()) break;
+      jobSet(`กำลังแปลทั้งตอน หน้า ${i + 1}/${todo.length}`, (i / todo.length) * 100);
+      await translatePage(todo[i]);
+      jobSet(`กำลังแปลทั้งตอน หน้า ${i + 1}/${todo.length}`, ((i + 1) / todo.length) * 100);
+      await tick(30);
+    }
+  } finally {
+    state.translatingAll = false;
+    jobEnd();
   }
-  state.translatingAll = false;
   toggleButtons();
   renderEditor();
+  renderCleanPanel();
   toggleButtons();
 }
 
@@ -4031,8 +4205,20 @@ function downloadCurrent() {
   triggerDownload(exportPage(page), `${safeName(page.name)}-${state.lang}.png`);
 }
 
+// Export pages that have translated text or manual clean marks.
+function exportablePages() {
+  return state.pages.filter((p) => p.regions.some((r) => hasContent(r)) || (p.cleans || []).length > 0 || p.imgClean);
+}
+
+// The pages that the export button will write: the user's selection if any,
+// otherwise every exportable page.
 async function downloadAll() {
-  const pages = state.pages.filter((p) => p.regions.some((r) => hasContent(r)) || (p.cleans || []).length > 0);
+  let pages = exportablePages();
+  if (state.exportSel && state.exportSel.size) {
+    // state.exportSel holds the ids of pages the user unchecked (excluded).
+    const chosen = pages.filter((p) => !state.exportSel.has(p.id));
+    if (chosen.length) pages = chosen;
+  }
   if (!pages.length) {
     toast('ยังไม่มีข้อความที่แปลแล้ว', true);
     return;
@@ -4045,18 +4231,34 @@ async function downloadAll() {
     toast('โหลดตัวสร้าง ZIP ไม่สำเร็จ', true);
     return;
   }
+  jobStart(`กำลังสร้าง ZIP (${pages.length} หน้า)`);
   try {
     const zip = new JSZip();
-    pages.forEach((page, i) => {
-      const dataUrl = exportPage(page);
+    for (let i = 0; i < pages.length; i++) {
+      if (jobCancelled()) {
+        toast('ยกเลิกการส่งออกแล้ว');
+        return;
+      }
+      const page = pages[i];
+      jobSet(`กำลังส่งออกหน้า ${i + 1}/${pages.length} · ${page.name}`, (i / pages.length) * 100);
+      await tick(0);
+      const canvas = renderPageCanvas(page, { text: state.exportText });
+      const dataUrl = canvas.toDataURL('image/png');
+      canvas.width = 0;
+      canvas.height = 0; // release the page bitmap right away
       zip.file(`${pad2(i + 1)}-${safeName(page.name)}-${state.lang}.png`, dataUrl.split(',')[1], { base64: true });
-    });
+      jobSet(`กำลังส่งออกหน้า ${i + 1}/${pages.length} · ${page.name}`, ((i + 1) / pages.length) * 100);
+      await tick(0);
+    }
     const blob = await zip.generateAsync({ type: 'blob' });
     const url = URL.createObjectURL(blob);
     triggerDownload(url, `manga-${state.lang}-${pages.length}p.zip`);
     setTimeout(() => URL.revokeObjectURL(url), 60000);
+    toast(`ส่งออก ${pages.length} หน้าเป็น ZIP แล้ว`);
   } catch (err) {
     toast('สร้างไฟล์ ZIP ไม่สำเร็จ: ' + (err?.message || err), true);
+  } finally {
+    jobEnd();
   }
 }
 
@@ -4107,6 +4309,7 @@ function addManualBox() {
     opacity: null,
   };
   page.regions.push(region);
+  commitHistory(page);
   drawBase(page);
   renderOverlays(page);
   syncEditorMeta(page);
@@ -4361,6 +4564,7 @@ function bindEvents() {
 
   els.downloadPageBtn.addEventListener('click', () => {
     els.exportMenu.hidden = !els.exportMenu.hidden;
+    if (!els.exportMenu.hidden) renderExportPageList();
   });
   els.exportPngBtn.addEventListener('click', () => {
     els.exportMenu.hidden = true;
@@ -5005,8 +5209,1157 @@ function goHome() {
   renderAll();
 }
 
+/* =========================================================
+   Job progress + cancel
+   ========================================================= */
+
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function jobStart(label) {
+  state.job = { label, pct: 0, cancel: false, ctrl: null };
+  els.jobBar.hidden = false;
+  els.jobLabel.textContent = label;
+  els.jobFill.style.width = '0%';
+  els.jobCancelBtn.disabled = false;
+  els.jobCancelBtn.textContent = 'ยกเลิก';
+}
+
+function jobSet(label, pct) {
+  if (!state.job) return;
+  if (label) {
+    state.job.label = label;
+    els.jobLabel.textContent = label;
+  }
+  if (Number.isFinite(pct)) {
+    state.job.pct = pct;
+    els.jobFill.style.width = clamp(Math.round(pct), 0, 100) + '%';
+  }
+}
+
+function jobEnd() {
+  state.job = null;
+  if (els.jobBar) els.jobBar.hidden = true;
+}
+
+function jobCancelled() {
+  return Boolean(state.job && state.job.cancel);
+}
+
+function cancelJob() {
+  if (!state.job) return;
+  state.job.cancel = true;
+  try { state.job.ctrl?.abort(); } catch {}
+  els.jobLabel.textContent = 'กำลังยกเลิก...';
+  els.jobCancelBtn.disabled = true;
+}
+
+/* =========================================================
+   Undo / Redo (per page)
+   ========================================================= */
+
+function cloneSnapRegion(r) {
+  const c = { ...r, box: { ...r.box } };
+  if (Array.isArray(r.shapeFrac)) c.shapeFrac = r.shapeFrac.map((p) => [...p]);
+  if (Array.isArray(r.shape)) c.shape = r.shape.map((p) => [...p]);
+  if (Array.isArray(r.parts)) {
+    c.parts = r.parts.map((p) => ({
+      ...p,
+      runs: Array.isArray(p.runs) ? p.runs.map((x) => ({ ...x, style: x && x.style ? { ...x.style } : x && x.style })) : p.runs,
+    }));
+  }
+  if (Array.isArray(r.offset)) c.offset = [...r.offset];
+  return c;
+}
+
+function snapshotPage(page) {
+  return {
+    regions: page.regions.map(cloneSnapRegion),
+    cleans: (page.cleans || []).map((c) => ({ ...c, box: { ...c.box } })),
+    selectedId: state.selectedId,
+  };
+}
+
+function cloneSnapshot(snap) {
+  return {
+    regions: snap.regions.map(cloneSnapRegion),
+    cleans: snap.cleans.map((c) => ({ ...c, box: { ...c.box } })),
+    selectedId: snap.selectedId,
+  };
+}
+
+function commitHistory(page) {
+  if (!page) return;
+  if (!Array.isArray(page._undo)) page._undo = [];
+  if (!Array.isArray(page._redo)) page._redo = [];
+  page._undo.push(snapshotPage(page));
+  if (page._undo.length > 40) page._undo.shift();
+  page._redo = [];
+  updateUndoButtons();
+}
+
+function scheduleHistory(page) {
+  if (!page) return;
+  clearTimeout(page._histTimer);
+  page._histTimer = setTimeout(() => commitHistory(page), 600);
+}
+
+function restoreSnapshot(page, snap) {
+  page.regions = snap.regions.map(cloneSnapRegion);
+  page.cleans = snap.cleans.map((c) => ({ ...c, box: { ...c.box } }));
+  state.selectedId = snap.selectedId && page.regions.some((r) => r.id === snap.selectedId) ? snap.selectedId : null;
+}
+
+function updateUndoButtons() {
+  const page = currentPage();
+  if (els.undoBtn) els.undoBtn.disabled = !(page && page._undo && page._undo.length > 1);
+  if (els.redoBtn) els.redoBtn.disabled = !(page && page._redo && page._redo.length > 0);
+}
+
+function afterHistory(page) {
+  drawBase(page);
+  renderOverlays(page);
+  renderBubbleList(page);
+  syncEditorMeta(page);
+  updateUndoButtons();
+  renderCleanPanel();
+  toggleButtons();
+}
+
+function undoPage() {
+  const page = currentPage();
+  if (!page || !page._undo || page._undo.length < 2) {
+    toast('ไม่มีรายการให้ Undo');
+    return;
+  }
+  if (!page._redo) page._redo = [];
+  page._redo.push(cloneSnapshot(snapshotPage(page)));
+  page._undo.pop();
+  restoreSnapshot(page, page._undo[page._undo.length - 1]);
+  afterHistory(page);
+}
+
+function redoPage() {
+  const page = currentPage();
+  if (!page || !page._redo || !page._redo.length) {
+    toast('ไม่มีรายการให้ Redo');
+    return;
+  }
+  const snap = page._redo.pop();
+  page._undo.push(cloneSnapshot(snap));
+  restoreSnapshot(page, cloneSnapshot(snap));
+  afterHistory(page);
+}
+
+/* =========================================================
+   Browser cleaning engine
+   Runs fully in the browser (Canvas + ImageData + JS inpainting).
+   No AI call and no API cost. Existing peelFill() is kept and reused.
+   ========================================================= */
+
+const CLEAN_MODE_LABELS = {
+  auto: 'อัตโนมัติ',
+  flat: 'Flat Color Fill',
+  gradient: 'Gradient Fill',
+  texture: 'Texture Inpainting',
+  edge: 'Edge Preservation',
+  adaptive: 'Adaptive Inpainting',
+};
+
+// Gaussian elimination for a 3x3 system (used for the gradient plane fit).
+function solve3(A, b) {
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < 3; col++) {
+    let piv = col;
+    for (let r = col + 1; r < 3; r++) if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
+    if (Math.abs(M[piv][col]) < 1e-9) return null;
+    if (piv !== col) { const t = M[piv]; M[piv] = M[col]; M[col] = t; }
+    for (let r = col + 1; r < 3; r++) {
+      const f = M[r][col] / M[col][col];
+      for (let c = col; c < 4; c++) M[r][c] -= f * M[col][c];
+    }
+  }
+  const x = [0, 0, 0];
+  for (let r = 2; r >= 0; r--) {
+    let s = M[r][3];
+    for (let c = r + 1; c < 3; c++) s -= M[r][c] * x[c];
+    x[r] = s / M[r][r];
+  }
+  return x;
+}
+
+// Known pixels within 2 px of the mask: the colours that surround the area.
+function ringSamples(R, G, B, mask, w, h) {
+  const samples = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (mask[i]) continue;
+      let near = false;
+      for (let dy = -2; dy <= 2 && !near; dy += 2) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= h) continue;
+        for (let dx = -2; dx <= 2; dx += 2) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= w) continue;
+          if (mask[yy * w + xx]) { near = true; break; }
+        }
+      }
+      if (!near) continue;
+      samples.push([x, y, R[i], G[i], B[i]]);
+    }
+  }
+  return samples;
+}
+
+// Measure the ring around the mask: mean colour, spread (std) and how well a
+// linear colour plane fits (for gradient backgrounds).
+function analyzeRing(R, G, B, mask, w, h) {
+  const samples = ringSamples(R, G, B, mask, w, h);
+  if (!samples.length) return null;
+  const stride = Math.max(1, Math.floor(samples.length / 4000));
+  let sr = 0, sg = 0, sb = 0, cnt = 0, mx = 0, my = 0;
+  for (let k = 0; k < samples.length; k += stride) {
+    const s = samples[k];
+    sr += s[2]; sg += s[3]; sb += s[4]; mx += s[0]; my += s[1]; cnt++;
+  }
+  const mr = sr / cnt, mg = sg / cnt, mb = sb / cnt;
+  mx /= cnt;
+  my /= cnt;
+  let vr = 0;
+  for (let k = 0; k < samples.length; k += stride) {
+    const s = samples[k];
+    const dr = s[2] - mr, dg = s[3] - mg, db = s[4] - mb;
+    vr += (dr * dr + dg * dg + db * db) / 3;
+  }
+  const std = Math.sqrt(vr / cnt);
+  let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+  const s1 = [0, 0, 0], sX = [0, 0, 0], sY = [0, 0, 0];
+  for (let k = 0; k < samples.length; k += stride) {
+    const s = samples[k];
+    const x = s[0] - mx;
+    const y = s[1] - my;
+    sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y;
+    const vals = [s[2], s[3], s[4]];
+    for (let c = 0; c < 3; c++) { s1[c] += vals[c]; sX[c] += vals[c] * x; sY[c] += vals[c] * y; }
+  }
+  const A = [[cnt, sx, sy], [sx, sxx, sxy], [sy, sxy, syy]];
+  const plane = [null, null, null];
+  let resid = Infinity;
+  for (let c = 0; c < 3; c++) {
+    const sol = solve3(A, [s1[c], sX[c], sY[c]]);
+    if (!sol) { plane[0] = null; break; }
+    plane[c] = sol;
+  }
+  if (plane[0]) {
+    let er = 0;
+    for (let k = 0; k < samples.length; k += stride) {
+      const s = samples[k];
+      const x = s[0] - mx;
+      const y = s[1] - my;
+      for (let c = 0; c < 3; c++) {
+        const p = plane[c][0] + plane[c][1] * x + plane[c][2] * y;
+        const d = (c === 0 ? s[2] : c === 1 ? s[3] : s[4]) - p;
+        er += (d * d) / 3;
+      }
+    }
+    resid = Math.sqrt(er / cnt);
+  }
+  return { mean: [mr, mg, mb], std, plane, resid, mx, my };
+}
+
+// Directional interpolation for Edge Preservation: every masked pixel takes the
+// colour that continues the nearest known pixels along its row and column, so
+// straight linework and panel borders keep their shape instead of smearing.
+function directionalFill(R, G, B, mask, w, h) {
+  const n = w * h;
+  const filled = new Uint8Array(n);
+  const acc = new Float32Array(n * 3), accN = new Float32Array(n);
+  const add = (i, r, g, b, weight) => { acc[i * 3] += r * weight; acc[i * 3 + 1] += g * weight; acc[i * 3 + 2] += b * weight; accN[i] += weight; };
+  // Horizontal sweeps.
+  for (let y = 0; y < h; y++) {
+    let x = 0;
+    while (x < w) {
+      if (!mask[y * w + x]) { x++; continue; }
+      const x0 = x;
+      let x1 = x;
+      while (x1 < w && mask[y * w + x1]) x1++;
+      const a = x0 - 1;
+      const b = x1;
+      const hasA = a >= 0;
+      const hasB = b < w;
+      if (hasA || hasB) {
+        for (let k = x0; k < x1; k++) {
+          const i = y * w + k;
+          const t = (k - x0 + 1) / (x1 - x0 + 1);
+          if (hasA && hasB) {
+            const ja = y * w + a, jb = y * w + b;
+            add(i, R[ja] + (R[jb] - R[ja]) * t, G[ja] + (G[jb] - G[ja]) * t, B[ja] + (B[jb] - B[ja]) * t, 2);
+          } else if (hasA) { const j = y * w + a; add(i, R[j], G[j], B[j], 2); }
+          else { const j = y * w + b; add(i, R[j], G[j], B[j], 2); }
+        }
+      }
+      x = x1;
+    }
+  }
+  // Vertical sweeps.
+  for (let x = 0; x < w; x++) {
+    let y = 0;
+    while (y < h) {
+      if (!mask[y * w + x]) { y++; continue; }
+      const y0 = y;
+      let y1 = y;
+      while (y1 < h && mask[y1 * w + x]) y1++;
+      const a = y0 - 1;
+      const b = y1;
+      const hasA = a >= 0;
+      const hasB = b < h;
+      if (hasA || hasB) {
+        for (let k = y0; k < y1; k++) {
+          const i = k * w + x;
+          const t = (k - y0 + 1) / (y1 - y0 + 1);
+          if (hasA && hasB) {
+            const ja = a * w + x, jb = b * w + x;
+            add(i, R[ja] + (R[jb] - R[ja]) * t, G[ja] + (G[jb] - G[ja]) * t, B[ja] + (B[jb] - B[ja]) * t, 1);
+          } else if (hasA) { const j = a * w + x; add(i, R[j], G[j], B[j], 1); }
+          else { const j = b * w + x; add(i, R[j], G[j], B[j], 1); }
+        }
+      }
+      y = y1;
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    if (!mask[i] || !accN[i]) continue;
+    R[i] = acc[i * 3] / accN[i];
+    G[i] = acc[i * 3 + 1] / accN[i];
+    B[i] = acc[i * 3 + 2] / accN[i];
+    filled[i] = 1;
+  }
+  return filled;
+}
+
+// Fill every masked pixel in R/G/B using the chosen cleaning mode.
+//   auto / adaptive : choose from the background around the mask
+//   flat            : one solid colour (flat bubbles)
+//   gradient        : fitted linear colour plane (gradient backgrounds)
+//   texture         : inward peel diffusion (peelFill) for patterned artwork
+//   edge            : directional interpolation, keeps lines and borders sharp
+function fillInpaint(R, G, B, mask, w, h, mode = 'auto', strength = 50, baseRounds = 4) {
+  try {
+    const m = ['auto', 'flat', 'gradient', 'texture', 'edge', 'adaptive'].includes(mode) ? mode : 'auto';
+    const st = analyzeRing(R, G, B, mask, w, h);
+    if (!st) return;
+    let use = m;
+    if (m === 'auto' || m === 'adaptive') {
+      if (st.std < 9) use = 'flat';
+      else if (st.plane[0] && st.resid < 9) use = 'gradient';
+      else if (m === 'adaptive') use = st.std < 28 ? 'edge' : 'texture';
+      else use = 'texture';
+    }
+    const n = w * h;
+    const s = clamp(Number(strength) || 50, 0, 100);
+    if (use === 'flat') {
+      for (let i = 0; i < n; i++) {
+        if (!mask[i]) continue;
+        R[i] = st.mean[0]; G[i] = st.mean[1]; B[i] = st.mean[2];
+      }
+      return;
+    }
+    if (use === 'gradient' && st.plane[0]) {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          if (!mask[i]) continue;
+          const dx = x - st.mx;
+          const dy = y - st.my;
+          R[i] = clamp(st.plane[0][0] + st.plane[0][1] * dx + st.plane[0][2] * dy, 0, 255);
+          G[i] = clamp(st.plane[1][0] + st.plane[1][1] * dx + st.plane[1][2] * dy, 0, 255);
+          B[i] = clamp(st.plane[2][0] + st.plane[2][1] * dx + st.plane[2][2] * dy, 0, 255);
+        }
+      }
+      return;
+    }
+    if (use === 'edge') {
+      const m2 = Uint8Array.from(mask);
+      const filled = directionalFill(R, G, B, mask, w, h);
+      for (let i = 0; i < n; i++) if (filled[i]) m2[i] = 0;
+      peelFill(R, G, B, m2, w, h, 2);
+      return;
+    }
+    // texture (and gradient fallback): inward peel diffusion. The strength
+    // slider adds smoothing rounds for a softer blend.
+    const rounds = Math.max(1, Math.round((Number(baseRounds) || 4) + s / 25));
+    peelFill(R, G, B, mask, w, h, rounds);
+  } catch {
+    // Never let an inpaint error break the page: fall back to plain diffusion.
+    try { peelFill(R, G, B, mask, w, h, 2); } catch {}
+  }
+}
+
+// Manual Mask cleaning: erase the painted mask on the page artwork. The page
+// is processed in 512 px tiles with a 24 px margin, one tile at a time, so a
+// very tall webtoon page does not need one huge pixel buffer.
+async function applyMaskClean(page, maskCanvas, onProgress, isCancelled) {
+  const W = page.width;
+  const H = page.height;
+  const base = page.imgClean || (() => {
+    const c = document.createElement('canvas');
+    c.width = W;
+    c.height = H;
+    c.getContext('2d').drawImage(page.img, 0, 0);
+    return c;
+  })();
+  const mctx = maskCanvas.getContext('2d', { willReadFrequently: true });
+  const mdata = mctx.getImageData(0, 0, W, H).data;
+  let minX = W, minY = H, maxX = -1, maxY = -1, count = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (mdata[(y * W + x) * 4 + 3] > 128) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        count++;
+      }
+    }
+  }
+  if (!count) return { ok: false, error: 'ยังไม่ได้ระบาย Mask บนภาพ' };
+  const out = document.createElement('canvas');
+  out.width = W;
+  out.height = H;
+  const octx = out.getContext('2d', { willReadFrequently: true });
+  octx.drawImage(base, 0, 0);
+  const pad = 24;
+  const TILE = 512;
+  const cols = Math.ceil((maxX - minX + 1) / TILE);
+  const rows = Math.ceil((maxY - minY + 1) / TILE);
+  const total = cols * rows;
+  let done = 0;
+  for (let ty = 0; ty < rows; ty++) {
+    for (let tx = 0; tx < cols; tx++) {
+      if (jobCancelled() || (isCancelled && isCancelled())) return { ok: false, cancelled: true };
+      const cx0 = minX + tx * TILE;
+      const cy0 = minY + ty * TILE;
+      const x0 = Math.max(0, cx0 - pad);
+      const y0 = Math.max(0, cy0 - pad);
+      const x1 = Math.min(W - 1, cx0 + TILE - 1 + pad);
+      const y1 = Math.min(H - 1, cy0 + TILE - 1 + pad);
+      const w = x1 - x0 + 1;
+      const h = y1 - y0 + 1;
+      const img = octx.getImageData(x0, y0, w, h);
+      const d = img.data;
+      const mask = new Uint8Array(w * h);
+      let mc = 0;
+      for (let y = 0; y < h; y++) {
+        const yy = y0 + y;
+        if (yy < cy0 || yy >= cy0 + TILE) continue;
+        for (let x = 0; x < w; x++) {
+          const xx = x0 + x;
+          if (xx < cx0 || xx >= cx0 + TILE) continue;
+          if (mdata[(yy * W + xx) * 4 + 3] > 128) { mask[y * w + x] = 1; mc++; }
+        }
+      }
+      if (mc) {
+        const n = w * h;
+        const R = new Float32Array(n), G = new Float32Array(n), B = new Float32Array(n);
+        let sr = 0, sg = 0, sb = 0, cnt = 0;
+        for (let i = 0; i < n; i++) {
+          const j = i * 4;
+          if (!mask[i]) { sr += d[j]; sg += d[j + 1]; sb += d[j + 2]; cnt++; }
+        }
+        const ar = cnt ? sr / cnt : 128, ag = cnt ? sg / cnt : 128, ab = cnt ? sb / cnt : 128;
+        for (let i = 0; i < n; i++) {
+          const j = i * 4;
+          if (mask[i]) { R[i] = ar; G[i] = ag; B[i] = ab; }
+          else { R[i] = d[j]; G[i] = d[j + 1]; B[i] = d[j + 2]; }
+        }
+        fillInpaint(R, G, B, mask, w, h, state.clean.mode, state.clean.strength);
+        for (let i = 0; i < n; i++) {
+          if (!mask[i]) continue;
+          const j = i * 4;
+          d[j] = Math.round(clamp(R[i], 0, 255));
+          d[j + 1] = Math.round(clamp(G[i], 0, 255));
+          d[j + 2] = Math.round(clamp(B[i], 0, 255));
+          d[j + 3] = 255;
+        }
+        octx.putImageData(img, x0, y0);
+      }
+      done++;
+      if (onProgress) onProgress(done / total);
+      await tick(0);
+    }
+  }
+  // Keep the previous artwork (the original page on the first apply) so the
+  // user can always restore the page before cleaning.
+  if (!Array.isArray(page.cleanHistory)) page.cleanHistory = [];
+  page.cleanHistory.push(base);
+  if (page.cleanHistory.length > 3) page.cleanHistory.shift();
+  page.imgClean = out;
+  return { ok: true };
+}
+
+// Redraw every page after the artwork changed (mask cleaning / restore).
+function refreshAfterArt() {
+  for (const p of state.pages) refreshSheet(p);
+  const page = currentPage();
+  if (!page) return;
+  renderOverlays(page);
+  renderBubbleList(page);
+  syncEditorMeta(page);
+  renderCleanPanel();
+  updateUndoButtons();
+  toggleButtons();
+}
+
+function revertClean(page) {
+  if (!page || !Array.isArray(page.cleanHistory) || !page.cleanHistory.length) {
+    toast('ไม่มีภาพก่อนคลีนให้คืนค่า', true);
+    return;
+  }
+  page.imgClean = page.cleanHistory.pop() || null;
+  refreshAfterArt();
+  drawBase(page);
+  renderCleanPanel();
+  toast('คืนค่าภาพก่อนคลีนแล้ว');
+}
+
+// "เริ่มคลีนหน้าใหม่": re-clean every bubble of this page with the current mode.
+function recleanPage() {
+  const page = currentPage();
+  if (!page || page.status === 'translating') return;
+  const list = page.regions.filter((r) => r.visible && hasContent(r) && (r.place || 'auto') === 'auto');
+  if (!list.length) {
+    toast('ไม่มีกล่องข้อความในหน้านี้ให้คลีนใหม่', true);
+    return;
+  }
+  for (const r of list) recleanRegion(page, r, true);
+  commitHistory(page);
+  drawBase(page);
+  applyOverlayFonts(page);
+  updateBubbleTools(page);
+  renderCleanPanel();
+  toast(`เริ่มคลีนใหม่ ${list.length} กล่อง ด้วยโหมด ${CLEAN_MODE_LABELS[state.clean.mode] || state.clean.mode}`);
+}
+
+function renderCleanPanel() {
+  if (els.cleanModeSel) els.cleanModeSel.value = state.clean.mode;
+  if (els.cleanStrength) els.cleanStrength.value = String(state.clean.strength);
+  if (els.cleanStrengthVal) els.cleanStrengthVal.textContent = String(state.clean.strength);
+  const page = currentPage();
+  if (els.revertCleanBtn) els.revertCleanBtn.disabled = !(page && Array.isArray(page.cleanHistory) && page.cleanHistory.length);
+  if (els.recleanPageBtn) els.recleanPageBtn.disabled = !page || page.status === 'translating';
+  if (els.openMaskBtn) els.openMaskBtn.disabled = !page || page.status === 'translating';
+  if (els.openCompareBtn) els.openCompareBtn.disabled = !page;
+  if (!els.cleanPageList) return;
+  els.cleanPageList.innerHTML = '';
+  if (els.cleanPageCount) els.cleanPageCount.textContent = `${state.pages.length} หน้า`;
+  if (!state.pages.length) {
+    const e = document.createElement('div');
+    e.className = 'bl-empty';
+    e.textContent = 'ยังไม่มีหน้าในตอนนี้';
+    els.cleanPageList.append(e);
+    return;
+  }
+  state.pages.forEach((p, i) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cp-item' + (p.id === state.currentId ? ' active' : '');
+    btn.title = 'คลิกเพื่อไปหน้านี้';
+    const name = document.createElement('span');
+    name.className = 'cp-name';
+    name.textContent = `${i + 1}. ${p.name}`;
+    const st = document.createElement('span');
+    let cls = '';
+    let label = 'รอแปล';
+    const cleaned = Boolean(p.imgClean || (p.cleans || []).length);
+    if (p.status === 'translating') { cls = 'busy'; label = p.progress || 'กำลังแปล...'; }
+    else if (p.status === 'error') { cls = 'err'; label = 'ผิดพลาด'; }
+    else if (p.status === 'done' || (p.regions || []).some((r) => hasContent(r))) { cls = cleaned ? 'cleaned' : 'done'; label = cleaned ? 'แปล+คลีนแล้ว' : 'แปลแล้ว'; }
+    else if (cleaned) { cls = 'cleaned'; label = 'คลีนแล้ว'; }
+    st.className = 'cp-state ' + cls;
+    st.textContent = label;
+    btn.append(name, st);
+    btn.addEventListener('click', () => selectPage(p.id));
+    els.cleanPageList.append(btn);
+  });
+}
+
+// Export page checklist (the unchecked pages go into state.exportSel).
+function renderExportPageList() {
+  if (!els.exportPageList) return;
+  els.exportPageList.innerHTML = '';
+  if (els.exportTextChk) els.exportTextChk.checked = state.exportText !== false;
+  const pages = exportablePages();
+  if (!state.exportSel) state.exportSel = new Set();
+  if (!pages.length) return;
+  pages.forEach((p, i) => {
+    const label = document.createElement('label');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = !state.exportSel.has(p.id);
+    cb.addEventListener('change', () => {
+      if (cb.checked) state.exportSel.delete(p.id);
+      else state.exportSel.add(p.id);
+    });
+    const name = document.createElement('span');
+    name.className = 'ep-name';
+    name.textContent = `${i + 1}. ${p.name}`;
+    label.title = p.name;
+    label.append(cb, name);
+    els.exportPageList.append(label);
+  });
+}
+
+/* =========================================================
+   Manual Mask Editor
+   ========================================================= */
+
+const maskEd = {
+  pageId: null,
+  tool: 'brush',
+  size: 24,
+  hard: 85,
+  zoom: 1,
+  showMask: true,
+  strokes: [],
+  redo: [],
+  drawing: null,
+  panStart: null,
+  spaceDown: false,
+  layer: null,
+  cancelApply: false,
+};
+
+function maskZoomFitValue(page) {
+  const vw = Math.max(200, (els.maskViewport?.clientWidth || 800) - 24);
+  const vh = Math.max(200, Math.min(window.innerHeight * 0.6, 640));
+  return clamp(Math.min(vw / page.width, vh / page.height), 0.05, 4);
+}
+
+function setMaskInfo(text) {
+  if (els.maskInfo) els.maskInfo.textContent = text;
+}
+
+function maskApplyZoom() {
+  const page = currentPage();
+  if (!page) return;
+  els.maskCanvas.style.width = Math.max(1, Math.round(page.width * maskEd.zoom)) + 'px';
+  els.maskCanvas.style.height = 'auto';
+  els.maskZoomLabel.textContent = Math.round(maskEd.zoom * 100) + '%';
+}
+
+function maskToolUi() {
+  els.maskBrushBtn.classList.toggle('active', maskEd.tool === 'brush');
+  els.maskEraserBtn.classList.toggle('active', maskEd.tool === 'eraser');
+  els.maskPanBtn.classList.toggle('active', maskEd.tool === 'pan');
+  els.maskCanvas.classList.toggle('panning', maskEd.tool === 'pan');
+  els.maskUndoBtn.disabled = !maskEd.strokes.length;
+  els.maskRedoBtn.disabled = !maskEd.redo.length;
+  els.maskPreviewBtn.classList.toggle('active', maskEd.showMask);
+  els.maskPreviewBtn.textContent = maskEd.showMask ? 'ซ่อน Mask' : 'แสดง Mask';
+}
+
+function maskDrawStroke(ctx, s) {
+  ctx.save();
+  ctx.globalCompositeOperation = s.tool === 'eraser' ? 'destination-out' : 'source-over';
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  const r = Math.max(1, s.size / 2);
+  const hard = clamp(s.hard / 100, 0, 1);
+  const stamp = (x, y) => {
+    if (hard >= 0.99) {
+      ctx.fillStyle = 'rgba(255,48,48,1)';
+    } else {
+      const g = ctx.createRadialGradient(x, y, Math.max(0, r * hard), x, y, r);
+      g.addColorStop(0, 'rgba(255,48,48,1)');
+      g.addColorStop(1, 'rgba(255,48,48,0)');
+      ctx.fillStyle = g;
+    }
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  };
+  const pts = s.points;
+  if (pts.length === 1) {
+    stamp(pts[0][0], pts[0][1]);
+  } else {
+    const step = Math.max(1, r * 0.35);
+    for (let i = 1; i < pts.length; i++) {
+      const [x0, y0] = pts[i - 1];
+      const [x1, y1] = pts[i];
+      const n = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / step));
+      for (let k = 0; k <= n; k++) stamp(x0 + (x1 - x0) * (k / n), y0 + (y1 - y0) * (k / n));
+    }
+  }
+  ctx.restore();
+}
+
+function maskReplay() {
+  const layer = maskEd.layer;
+  if (!layer) return;
+  const lctx = layer.getContext('2d');
+  lctx.clearRect(0, 0, layer.width, layer.height);
+  for (const s of maskEd.strokes) maskDrawStroke(lctx, s);
+}
+
+function maskRender() {
+  const page = currentPage();
+  if (!page || !maskEd.layer || maskEd.pageId !== page.id) return;
+  const cv = els.maskCanvas;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.drawImage(artSource(page), 0, 0, cv.width, cv.height);
+  if (maskEd.showMask) ctx.drawImage(maskEd.layer, 0, 0);
+}
+
+function maskPointFromEvent(e) {
+  const cv = els.maskCanvas;
+  const rect = cv.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  return {
+    x: clamp((e.clientX - rect.left) / rect.width * cv.width, 0, cv.width),
+    y: clamp((e.clientY - rect.top) / rect.height * cv.height, 0, cv.height),
+  };
+}
+
+function maskOpen() {
+  const page = currentPage();
+  if (!page) return;
+  if (page.status === 'translating') {
+    toast('หน้านี้กำลังแปลอยู่ รอสักครู่', true);
+    return;
+  }
+  maskEd.pageId = page.id;
+  maskEd.tool = 'brush';
+  maskEd.showMask = true;
+  maskEd.strokes = [];
+  maskEd.redo = [];
+  maskEd.drawing = null;
+  maskEd.panStart = null;
+  maskEd.cancelApply = false;
+  const cv = els.maskCanvas;
+  cv.width = page.width;
+  cv.height = page.height;
+  maskEd.layer = document.createElement('canvas');
+  maskEd.layer.width = page.width;
+  maskEd.layer.height = page.height;
+  els.maskModal.hidden = false;
+  els.maskMode.value = state.clean.mode;
+  els.maskSize.value = String(maskEd.size);
+  els.maskSizeVal.textContent = String(maskEd.size);
+  els.maskHard.value = String(maskEd.hard);
+  els.maskHardVal.textContent = String(maskEd.hard);
+  maskEd.zoom = maskZoomFitValue(page);
+  maskToolUi();
+  maskApplyZoom();
+  maskRender();
+  setMaskInfo('ระบายสีแดงทับข้อความที่ต้องการลบ แล้วกด Apply Cleaning');
+}
+
+function maskClose() {
+  maskEd.cancelApply = true;
+  maskEd.drawing = null;
+  maskEd.panStart = null;
+  els.maskModal.hidden = true;
+  maskEd.pageId = null;
+  maskEd.layer = null;
+  maskEd.strokes = [];
+  maskEd.redo = [];
+}
+
+/* =========================================================
+   Before / After Preview
+   ========================================================= */
+
+const compareState = { pageId: null, zoom: 1, mode: 'split', split: 50, before: null, after: null, dragging: false };
+
+function compareBaseWidth() {
+  const before = compareState.before;
+  if (!before) return 1;
+  return compareState.mode === 'side' ? before.width * 2 : before.width;
+}
+
+function compareApplyZoom() {
+  if (!compareState.before) return;
+  const baseW = compareBaseWidth();
+  els.compareCanvas.style.width = Math.max(1, Math.round(baseW * compareState.zoom)) + 'px';
+  els.compareCanvas.style.height = 'auto';
+  els.compareZoomLabel.textContent = Math.round(compareState.zoom * 100) + '%';
+}
+
+function compareFit() {
+  if (!compareState.before) return;
+  const vw = Math.max(200, (els.compareViewport?.clientWidth || 900) - 26);
+  compareState.zoom = clamp(vw / compareBaseWidth(), 0.05, 4);
+  compareApplyZoom();
+}
+
+function compareRender() {
+  const { before, after } = compareState;
+  if (!before || !after) return;
+  const W = before.width;
+  const H = before.height;
+  const cv = els.compareCanvas;
+  const mode = compareState.mode;
+  cv.width = mode === 'side' ? W * 2 : W;
+  cv.height = H;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const fontSize = Math.max(14, Math.round(Math.min(W, 2000) * 0.018));
+  const tag = (text, x, y, align) => {
+    ctx.save();
+    ctx.font = `bold ${fontSize}px sans-serif`;
+    ctx.textAlign = align;
+    ctx.textBaseline = 'top';
+    const tw = ctx.measureText(text).width;
+    const pad = Math.round(fontSize * 0.45);
+    const tx = align === 'right' ? x - tw - pad * 2 : x;
+    ctx.fillStyle = 'rgba(24,18,52,0.72)';
+    ctx.fillRect(tx, y, tw + pad * 2, fontSize + pad * 1.4);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(text, align === 'right' ? x - pad : x + pad, y + pad * 0.7);
+    ctx.restore();
+  };
+  if (mode === 'side') {
+    ctx.drawImage(before, 0, 0);
+    ctx.drawImage(after, W, 0);
+    ctx.fillStyle = '#7c3aed';
+    ctx.fillRect(W - 2, 0, 4, H);
+    tag('ก่อนคลีน (ต้นฉบับ)', 10, 10, 'left');
+    tag('หลังคลีน + ข้อความแปล', W + 10, 10, 'left');
+  } else if (mode === 'before') {
+    ctx.drawImage(before, 0, 0);
+    tag('ก่อนคลีน (ต้นฉบับ)', 10, 10, 'left');
+  } else if (mode === 'after') {
+    ctx.drawImage(after, 0, 0);
+    tag('หลังคลีน + ข้อความแปล', W - 10, 10, 'right');
+  } else {
+    ctx.drawImage(before, 0, 0);
+    const sx = Math.round((clamp(compareState.split, 0, 100) / 100) * W);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(sx, 0, W - sx, H);
+    ctx.clip();
+    ctx.drawImage(after, 0, 0);
+    ctx.restore();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(sx - 2, 0, 4, H);
+    ctx.fillStyle = '#7c3aed';
+    ctx.fillRect(sx - 1, 0, 2, H);
+    const rr = Math.max(12, Math.min(24, W * 0.03));
+    ctx.beginPath();
+    ctx.arc(sx, H / 2, rr, 0, Math.PI * 2);
+    ctx.fillStyle = '#7c3aed';
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `bold ${Math.round(rr * 1.05)}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('⇔', sx, H / 2 + 1);
+    tag('ก่อนคลีน (ต้นฉบับ)', 10, 10, 'left');
+    tag('หลังคลีน + ข้อความแปล', W - 10, 10, 'right');
+  }
+}
+
+function compareOpen() {
+  const page = currentPage();
+  if (!page) {
+    toast('ยังไม่มีหน้าให้เปรียบเทียบ', true);
+    return;
+  }
+  compareState.pageId = page.id;
+  compareState.split = 50;
+  const W = page.width;
+  const H = page.height;
+  try {
+    const before = document.createElement('canvas');
+    before.width = W;
+    before.height = H;
+    before.getContext('2d').drawImage(page.img, 0, 0);
+    const after = document.createElement('canvas');
+    after.width = W;
+    after.height = H;
+    paintPage(after.getContext('2d'), page, true);
+    compareState.before = before;
+    compareState.after = after;
+  } catch (err) {
+    toast('สร้างภาพเปรียบเทียบไม่สำเร็จ: ' + (err?.message || err), true);
+    return;
+  }
+  els.compareSlider.value = '50';
+  els.compareMode.value = compareState.mode;
+  els.compareModal.hidden = false;
+  compareFit();
+  compareRender();
+}
+
+/* =========================================================
+   Events for cleaning UI, mask editor, compare, undo and jobs
+   ========================================================= */
+
+function bindExtraEvents() {
+  if (els.jobCancelBtn) els.jobCancelBtn.addEventListener('click', cancelJob);
+  if (els.undoBtn) els.undoBtn.addEventListener('click', undoPage);
+  if (els.redoBtn) els.redoBtn.addEventListener('click', redoPage);
+
+  const typing = (t) => t && (t.isContentEditable || /INPUT|TEXTAREA|SELECT/.test(t.tagName || ''));
+  window.addEventListener('keydown', (e) => {
+    if (!els.maskModal.hidden) {
+      if (e.key === 'Escape') { e.preventDefault(); maskClose(); return; }
+      if (e.code === 'Space') { maskEd.spaceDown = true; }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) maskRedo(); else maskUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); maskRedo(); return; }
+      return;
+    }
+    if (!els.compareModal.hidden && e.key === 'Escape') { compareClose(); return; }
+    if (!(e.ctrlKey || e.metaKey) || typing(e.target) || state.view !== 'workspace' || !currentPage()) return;
+    const key = e.key.toLowerCase();
+    if (key === 'z') { e.preventDefault(); if (e.shiftKey) redoPage(); else undoPage(); }
+    else if (key === 'y') { e.preventDefault(); redoPage(); }
+  });
+  window.addEventListener('keyup', (e) => { if (e.code === 'Space') maskEd.spaceDown = false; });
+
+  if (els.cleanModeSel) els.cleanModeSel.addEventListener('change', () => {
+    state.clean.mode = els.cleanModeSel.value;
+    if (els.maskMode) els.maskMode.value = state.clean.mode;
+    toast(`โหมดคลีน: ${CLEAN_MODE_LABELS[state.clean.mode] || state.clean.mode} · กด "เริ่มคลีนหน้าใหม่" เพื่อใช้กับหน้านี้`);
+  });
+  if (els.cleanStrength) els.cleanStrength.addEventListener('input', () => {
+    state.clean.strength = clamp(Math.round(Number(els.cleanStrength.value) || 0), 0, 100);
+    els.cleanStrengthVal.textContent = String(state.clean.strength);
+  });
+  if (els.recleanPageBtn) els.recleanPageBtn.addEventListener('click', recleanPage);
+  if (els.revertCleanBtn) els.revertCleanBtn.addEventListener('click', () => revertClean(currentPage()));
+  if (els.openMaskBtn) els.openMaskBtn.addEventListener('click', maskOpen);
+  if (els.openCompareBtn) els.openCompareBtn.addEventListener('click', compareOpen);
+
+  if (els.exportTextChk) els.exportTextChk.addEventListener('change', () => { state.exportText = els.exportTextChk.checked; });
+
+  /* ---------- mask editor events ---------- */
+  if (els.maskModal) {
+    els.maskBrushBtn.addEventListener('click', () => { maskEd.tool = 'brush'; maskToolUi(); });
+    els.maskEraserBtn.addEventListener('click', () => { maskEd.tool = 'eraser'; maskToolUi(); });
+    els.maskPanBtn.addEventListener('click', () => { maskEd.tool = 'pan'; maskToolUi(); });
+    els.maskSize.addEventListener('input', () => {
+      maskEd.size = clamp(Number(els.maskSize.value) || 24, 4, 160);
+      els.maskSizeVal.textContent = String(maskEd.size);
+    });
+    els.maskHard.addEventListener('input', () => {
+      maskEd.hard = clamp(Number(els.maskHard.value) || 0, 0, 100);
+      els.maskHardVal.textContent = String(maskEd.hard);
+    });
+    els.maskMode.addEventListener('change', () => {
+      state.clean.mode = els.maskMode.value;
+      if (els.cleanModeSel) els.cleanModeSel.value = state.clean.mode;
+    });
+    const maskUndoBtn = els.maskUndoBtn;
+    maskUndoBtn.addEventListener('click', maskUndo);
+    els.maskRedoBtn.addEventListener('click', maskRedo);
+    els.maskClearBtn.addEventListener('click', () => {
+      maskEd.strokes = [];
+      maskEd.redo = [];
+      maskReplay();
+      maskRender();
+      maskToolUi();
+      setMaskInfo('ล้าง Mask แล้ว');
+    });
+    els.maskPreviewBtn.addEventListener('click', () => {
+      maskEd.showMask = !maskEd.showMask;
+      maskToolUi();
+      maskRender();
+    });
+    const zoomBy = (f) => {
+      const page = currentPage();
+      if (!page) return;
+      maskEd.zoom = clamp(maskEd.zoom * f, 0.05, 6);
+      maskApplyZoom();
+    };
+    els.maskZoomIn.addEventListener('click', () => zoomBy(1.25));
+    els.maskZoomOut.addEventListener('click', () => zoomBy(1 / 1.25));
+    els.maskZoomFit.addEventListener('click', () => {
+      const page = currentPage();
+      if (!page) return;
+      maskEd.zoom = maskZoomFitValue(page);
+      maskApplyZoom();
+    });
+    els.maskCloseBtn.addEventListener('click', maskClose);
+    els.maskCancelBtn.addEventListener('click', maskClose);
+    els.maskModal.addEventListener('click', (e) => { if (e.target === els.maskModal) maskClose(); });
+
+    const cv = els.maskCanvas;
+    cv.addEventListener('pointerdown', (e) => {
+      if (maskEd.pageId !== state.currentId) return;
+      const vp = els.maskViewport;
+      if (e.button === 1 || e.button === 2 || maskEd.tool === 'pan' || maskEd.spaceDown) {
+        maskEd.panStart = { x: e.clientX, y: e.clientY, left: vp.scrollLeft, top: vp.scrollTop };
+        try { cv.setPointerCapture(e.pointerId); } catch {}
+        e.preventDefault();
+        return;
+      }
+      if (e.button !== 0) return;
+      const p = maskPointFromEvent(e);
+      if (!p) return;
+      e.preventDefault();
+      try { cv.setPointerCapture(e.pointerId); } catch {}
+      const stroke = { tool: maskEd.tool === 'eraser' ? 'eraser' : 'brush', size: maskEd.size, hard: maskEd.hard, points: [[p.x, p.y]] };
+      maskEd.drawing = stroke;
+      maskDrawStroke(maskEd.layer.getContext('2d'), stroke);
+      maskRender();
+    });
+    cv.addEventListener('pointermove', (e) => {
+      if (maskEd.panStart) {
+        const vp = els.maskViewport;
+        vp.scrollLeft = maskEd.panStart.left - (e.clientX - maskEd.panStart.x);
+        vp.scrollTop = maskEd.panStart.top - (e.clientY - maskEd.panStart.y);
+        return;
+      }
+      const s = maskEd.drawing;
+      if (!s || !maskEd.layer) return;
+      const p = maskPointFromEvent(e);
+      if (!p) return;
+      const last = s.points[s.points.length - 1];
+      if (Math.hypot(p.x - last[0], p.y - last[1]) < Math.max(0.6, s.size * 0.08)) return;
+      maskDrawStroke(maskEd.layer.getContext('2d'), { tool: s.tool, size: s.size, hard: s.hard, points: [last, [p.x, p.y]] });
+      s.points.push([p.x, p.y]);
+      maskRender();
+    });
+    const endMaskStroke = () => {
+      if (maskEd.panStart) { maskEd.panStart = null; return; }
+      const s = maskEd.drawing;
+      if (!s) return;
+      maskEd.drawing = null;
+      maskEd.strokes.push(s);
+      maskEd.redo = [];
+      maskToolUi();
+    };
+    cv.addEventListener('pointerup', endMaskStroke);
+    cv.addEventListener('pointercancel', endMaskStroke);
+    cv.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    els.maskApplyBtn.addEventListener('click', async () => {
+      const page = currentPage();
+      if (!page || !maskEd.layer || maskEd.pageId !== page.id) return;
+      if (!maskEd.strokes.length) {
+        toast('ยังไม่ได้ระบาย Mask บนภาพ', true);
+        return;
+      }
+      maskEd.cancelApply = false;
+      els.maskApplyBtn.disabled = true;
+      els.maskCloseBtn.disabled = true;
+      setMaskInfo('กำลังคลีนตาม Mask... 0%');
+      const res = await applyMaskClean(page, maskEd.layer, (frac) => {
+        const pct = Math.round(frac * 100);
+        els.maskApplyBtn.textContent = `กำลังคลีน ${pct}%`;
+        setMaskInfo(`กำลังคลีนตาม Mask... ${pct}% · กดปิดเพื่อยกเลิกได้`);
+      }, () => maskEd.cancelApply);
+      els.maskApplyBtn.disabled = false;
+      els.maskCloseBtn.disabled = false;
+      els.maskApplyBtn.textContent = 'Apply Cleaning';
+      if (!res?.ok) {
+        if (res?.cancelled) {
+          setMaskInfo('ยกเลิกการคลีนแล้ว');
+          toast('ยกเลิกการคลีนแล้ว');
+        } else {
+          setMaskInfo(res?.error || 'คลีนไม่สำเร็จ');
+          toast(res?.error || 'คลีนไม่สำเร็จ', true);
+        }
+        return;
+      }
+      // Applied: clear the mask and show the cleaned artwork.
+      maskEd.strokes = [];
+      maskEd.redo = [];
+      maskReplay();
+      maskRender();
+      maskToolUi();
+      refreshAfterArt();
+      drawBase(page);
+      setMaskInfo('คลีนตาม Mask แล้ว · ระบายทับต่อได้เลย หรือกดปิด');
+      toast('คลีนข้อความตาม Mask แล้ว');
+    });
+  }
+
+  /* ---------- before / after preview events ---------- */
+  if (els.compareModal) {
+    els.compareCloseBtn.addEventListener('click', compareClose);
+    els.compareModal.addEventListener('click', (e) => { if (e.target === els.compareModal) compareClose(); });
+    els.compareMode.addEventListener('change', () => {
+      compareState.mode = els.compareMode.value;
+      compareFit();
+      compareRender();
+    });
+    els.compareSlider.addEventListener('input', () => {
+      compareState.split = clamp(Number(els.compareSlider.value) || 0, 0, 100);
+      compareRender();
+    });
+    const zoomBy = (f) => {
+      if (!compareState.before) return;
+      compareState.zoom = clamp(compareState.zoom * f, 0.05, 6);
+      compareApplyZoom();
+    };
+    els.compareZoomIn.addEventListener('click', () => zoomBy(1.25));
+    els.compareZoomOut.addEventListener('click', () => zoomBy(1 / 1.25));
+    els.compareZoomFit.addEventListener('click', compareFit);
+    const cv = els.compareCanvas;
+    const setSplitFromEvent = (e) => {
+      if (compareState.mode !== 'split' || !compareState.before) return;
+      const rect = cv.getBoundingClientRect();
+      if (!rect.width) return;
+      compareState.split = clamp(Math.round(((e.clientX - rect.left) / rect.width) * 100), 0, 100);
+      els.compareSlider.value = String(compareState.split);
+      compareRender();
+    };
+    cv.addEventListener('pointerdown', (e) => {
+      if (compareState.mode !== 'split') return;
+      compareState.dragging = true;
+      try { cv.setPointerCapture(e.pointerId); } catch {}
+      setSplitFromEvent(e);
+    });
+    cv.addEventListener('pointermove', (e) => { if (compareState.dragging) setSplitFromEvent(e); });
+    const endDrag = () => { compareState.dragging = false; };
+    cv.addEventListener('pointerup', endDrag);
+    cv.addEventListener('pointercancel', endDrag);
+  }
+}
+
+function maskUndo() {
+  if (!maskEd.strokes.length) return;
+  maskEd.redo.push(maskEd.strokes.pop());
+  maskReplay();
+  maskRender();
+  maskToolUi();
+}
+
+function maskRedo() {
+  if (!maskEd.redo.length) return;
+  maskEd.strokes.push(maskEd.redo.pop());
+  maskReplay();
+  maskRender();
+  maskToolUi();
+}
+
+function compareClose() {
+  els.compareModal.hidden = true;
+  compareState.pageId = null;
+  compareState.before = null;
+  compareState.after = null;
+  compareState.dragging = false;
+  els.compareCanvas.width = 0;
+  els.compareCanvas.height = 0;
+}
+
 async function init() {
   bindEvents();
+  bindExtraEvents();
   try {
     const res = await fetch('/api/config');
     if (res.ok) state.config = await res.json();
