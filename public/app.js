@@ -37,6 +37,8 @@ const state = {
   lang: 'th',
   config: null,
   settings: null,
+  selectedModel: '',
+  modelLoadError: false,
   models: null,
   modelSource: 'static',
   translatingAll: false,
@@ -100,6 +102,7 @@ const els = {
   modelHint: $('#modelHint'),
   modelInput: $('#modelInput'),
   modelSource: $('#modelSource'),
+  modelReloadBtn: $('#modelReloadBtn'),
   envModelLabel: $('#envModelLabel'),
   settingsBaseUrl: $('#settingsBaseUrl'),
   setupBanner: $('#setupBanner'),
@@ -3145,10 +3148,18 @@ async function translatePickedBox(page, box) {
         targetLang: state.lang,
         preset: state.style.preset,
         memory: memoryForLang(state.lang),
+        model: state.selectedModel || '',
       }),
     });
     try { data = await res.json(); } catch {}
-    if (!res.ok) throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
+    if (!res.ok) {
+      if (res.status === 400 && data && data.code === 'UNSUPPORTED_MODEL') {
+        revertSelectedModelToDefault();
+        toast(data.error || 'ไม่อนุญาตให้ใช้โมเดลนี้', true);
+        return;
+      }
+      throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
+    }
   } catch (err) {
     if (err?.name === 'AbortError') toast('ยกเลิกแล้ว');
     else toast(err?.message || 'อ่านข้อความไม่สำเร็จ', true);
@@ -4122,6 +4133,7 @@ async function translatePage(page) {
             targetLang: state.lang,
             preset: state.style.preset,
             memory: memoryForLang(state.lang),
+            model: state.selectedModel || '',
           }),
         });
       } catch (err) {
@@ -4130,7 +4142,12 @@ async function translatePage(page) {
       }
       let data = null;
       try { data = await res.json(); } catch {}
-      if (!res.ok) throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
+      if (!res.ok) {
+        if (res.status === 400 && data && data.code === 'UNSUPPORTED_MODEL') {
+          revertSelectedModelToDefault();
+        }
+        throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
+      }
 
       newTerms += mergeTerms(data.terms, state.lang);
       renderMemory();
@@ -4370,7 +4387,8 @@ function renderConfig() {
   const cfg = state.config;
   const configured = Boolean(cfg?.configured);
   els.setupBanner.hidden = configured;
-  if (cfg?.model) els.bannerModel.textContent = cfg.model;
+  const shownModel = state.selectedModel || cfg?.model;
+  if (shownModel) els.bannerModel.textContent = shownModel;
   if (els.bannerHelp) {
     els.bannerHelp.innerHTML = cfg?.serverless
       ? 'เพิ่ม Environment Variable ชื่อ <code>AI_API_KEY</code> (และ <code>AI_MODEL</code> ถ้าต้องการ) ในโปรเจกต์ Vercel แล้ว Redeploy'
@@ -4380,6 +4398,39 @@ function renderConfig() {
     state.settings.serverless = true;
     state.settings.manageKeys = false;
   }
+}
+
+const SELECTED_MODEL_KEY = 'manga-translator:selected-model';
+function readSelectedModel() {
+  try {
+    const value = localStorage.getItem(SELECTED_MODEL_KEY);
+    return typeof value === 'string' ? value.trim().slice(0, 100) : '';
+  } catch {
+    return '';
+  }
+}
+function writeSelectedModel(model) {
+  try {
+    const value = String(model || '').trim().slice(0, 100);
+    if (value) localStorage.setItem(SELECTED_MODEL_KEY, value);
+    else localStorage.removeItem(SELECTED_MODEL_KEY);
+  } catch {}
+}
+function defaultModelName() {
+  const envModel = state.settings && typeof state.settings.envModel === 'string' ? state.settings.envModel.trim() : '';
+  const models = Array.isArray(state.models) ? state.models : [];
+  if (envModel && models.includes(envModel)) return envModel;
+  if (models.length) return models[0];
+  return envModel || 'gemini-3.8-flash';
+}
+function revertSelectedModelToDefault() {
+  const next = defaultModelName();
+  state.selectedModel = next;
+  writeSelectedModel(next);
+  renderModelOptions();
+  if (els.modelSelect) els.modelSelect.value = next;
+  if (els.modelInput) els.modelInput.value = next;
+  toast(`เปลี่ยนโมเดลเป็น ${next} แล้ว`);
 }
 
 /* =========================================================
@@ -4401,23 +4452,41 @@ function openSettings() {
 }
 
 async function loadModels() {
+  state.modelLoadError = false;
   try {
     const res = await fetch('/api/models');
-    if (!res.ok) return;
+    if (!res.ok) throw new Error('โหลดรายการโมเดลไม่สำเร็จ');
     const data = await res.json();
-    state.models = data.models || [];
+    state.models = Array.isArray(data.models) ? data.models : [];
     state.modelSource = data.source || 'static';
+    validateSelectedModel();
     renderModelOptions();
-  } catch {}
+  } catch {
+    state.modelLoadError = true;
+    if (!Array.isArray(state.models) || !state.models.length) {
+      state.models = Array.isArray(state.settings && state.settings.models) ? state.settings.models : state.models || [];
+    }
+    renderModelOptions();
+    toast('โหลดรายการโมเดลไม่สำเร็จ — กดปุ่มโหลดใหม่', true);
+  }
+}
+
+function validateSelectedModel() {
+  const models = state.models && state.models.length ? state.models : (state.settings && Array.isArray(state.settings.models) ? state.settings.models : []);
+  if (!models.length) return;
+  const selected = state.selectedModel || '';
+  if (!selected) return;
+  if (models.includes(selected)) return;
+  revertSelectedModelToDefault();
 }
 
 function renderModelOptions() {
   const s = state.settings;
   if (!s) return;
   const models = state.models && state.models.length ? state.models : (s.models || []);
-  const current = s.model || '';
+  const current = state.selectedModel || '';
   const list = [...models];
-  if (current && !list.includes(current)) list.unshift(current);
+  if (current && current !== '__custom__' && !list.includes(current)) list.unshift(current);
   els.modelSelect.innerHTML = '';
   const addOpt = (value, label) => {
     const o = document.createElement('option');
@@ -4425,14 +4494,15 @@ function renderModelOptions() {
     o.textContent = label;
     els.modelSelect.append(o);
   };
-  list.forEach((m) => addOpt(m, m + (m === s.envModel ? ' (ค่าเริ่มต้น)' : '')));
-  addOpt('', 'ใช้ค่าเริ่มต้นจากไฟล์ .env (' + (s.envModel || '-') + ')');
+  list.forEach((m) => addOpt(m, m + (m === (s.envModel || '') ? ' (ค่าเริ่มต้น)' : '')));
+  addOpt('', 'ใช้ค่าเริ่มต้นจาก Vercel/ไฟล์ .env (' + (s.envModel || '-') + ')');
   addOpt('__custom__', 'กำหนดเอง...');
-  els.modelSelect.value = current;
-  els.modelInput.value = current;
+  els.modelSelect.value = current || '';
+  els.modelInput.value = current || '';
   els.modelInput.hidden = true;
-  els.modelSource.hidden = state.modelSource !== 'live';
-  els.modelSource.textContent = state.modelSource === 'live' ? 'รายการสดจาก Google' : '';
+  els.modelSource.hidden = false;
+  els.modelSource.textContent = state.modelSource === 'live' ? 'รายการสดจาก Google' : 'รายการสำรอง';
+  if (els.modelReloadBtn) els.modelReloadBtn.hidden = !state.modelLoadError;
 }
 
 function closeSettings() {
@@ -4453,20 +4523,20 @@ function renderSettings() {
       ? `คีย์ถูกเก็บไว้ในเครื่องที่ไฟล์ <code>data/settings.json</code> ไม่ได้ส่งไปที่อื่น · เซิร์ฟเวอร์: <code>${base}</code>`
       : `คีย์ถูกเก็บไว้ใน Environment Variables ของ Vercel (<code>AI_API_KEY</code>) เท่านั้น ไม่ส่งไปที่เบราว์เซอร์ และแก้จากหน้านี้ไม่ได้ · เซิร์ฟเวอร์: <code>${base}</code>`;
   }
-  // On Vercel the model also comes from Environment Variables only: the
-  // model picker cannot be saved, so lock it and say why.
-  els.modelSelect.disabled = !manage;
-  els.modelInput.disabled = !manage;
+  // The model is chosen per browser and saved in localStorage. API keys stay
+  // env-only on Vercel, but the model picker remains usable there.
+  els.modelSelect.disabled = false;
+  els.modelInput.disabled = false;
   if (els.modelHint) {
     els.modelHint.innerHTML = manage
       ? 'เลือกจากรายการ หรือเลือก "กำหนดเอง" เพื่อพิมพ์ชื่อโมเดลเอง · ค่าเริ่มต้นในไฟล์ .env: <span id="envModelLabel"></span>'
-      : 'เวอร์ชันออนไลน์เลือกโมเดลจากหน้านี้ไม่ได้ — ตั้งค่า <code>AI_MODEL</code> ใน Environment Variables ของ Vercel แล้ว Redeploy · ค่าเริ่มต้น: <span id="envModelLabel"></span>';
+      : 'เลือกโมเดลสำหรับ Browser นี้ (บันทึกเฉพาะเครื่องนี้) · ค่าเริ่มต้นจาก Vercel: <span id="envModelLabel"></span>';
     els.envModelLabel = $('#envModelLabel');
   }
   els.keyCount.textContent = `${s.keys.length} คีย์`;
   els.settingsBaseUrl.textContent = s.baseUrl || '';
   els.rotateKeys.checked = Boolean(s.rotate);
-  els.modelInput.value = s.model || '';
+  els.modelInput.value = state.selectedModel || '';
   els.envModelLabel.textContent = s.envModel || '-';
   if (!state.models || !state.models.length) state.models = s.models || [];
   renderModelOptions();
@@ -4712,21 +4782,28 @@ function bindEvents() {
     if (e.key === 'Enter') { e.preventDefault(); addKey(); }
   });
   els.modelSelect.addEventListener('change', () => {
-    if (state.settings && state.settings.manageKeys === false) return;
-    if (els.modelSelect.value === '__custom__') {
+    const value = els.modelSelect.value;
+    if (value === '__custom__') {
       els.modelInput.hidden = false;
-      els.modelInput.value = state.settings?.model || '';
+      els.modelInput.value = state.selectedModel || '';
       els.modelInput.focus();
       return;
     }
     els.modelInput.hidden = true;
-    updateSettings({ model: els.modelSelect.value });
+    state.selectedModel = value;
+    writeSelectedModel(value);
+    toast(value ? `เปลี่ยนโมเดลเป็น ${value} แล้ว` : 'เปลี่ยนเป็นค่าเริ่มต้นแล้ว');
+    renderModelOptions();
   });
   els.modelInput.addEventListener('change', () => {
-    if (state.settings && state.settings.manageKeys === false) return;
-    const value = els.modelInput.value.trim();
-    updateSettings({ model: value });
+    const value = els.modelInput.value.trim().slice(0, 100);
+    state.selectedModel = value;
+    writeSelectedModel(value);
+    els.modelInput.hidden = true;
+    toast(value ? `เปลี่ยนโมเดลเป็น ${value} แล้ว` : 'เปลี่ยนเป็นค่าเริ่มต้นแล้ว');
+    renderModelOptions();
   });
+  if (els.modelReloadBtn) els.modelReloadBtn.addEventListener('click', () => loadModels());
 
   els.newProjectBtn.addEventListener('click', openProjectModal);
   els.projectCreateBtn.addEventListener('click', createProject);
@@ -6278,6 +6355,7 @@ function compareClose() {
 async function init() {
   bindEvents();
   bindExtraEvents();
+  state.selectedModel = readSelectedModel();
   try {
     const res = await fetch('/api/config');
     if (res.ok) state.config = await res.json();
@@ -6287,6 +6365,7 @@ async function init() {
     if (res.ok) state.settings = await res.json();
   } catch {}
   renderConfig();
+  loadModels();
   renderHome();
   renderRoute();
   renderAll();
