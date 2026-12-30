@@ -437,9 +437,9 @@ export function directionalFill(R, G, B, mask, w, h) {
 //   edge            : directional interpolation, keeps lines and borders sharp
 // Strength (0-100) adds smoothing rounds for texture and is also used by the
 // callers to grow the mask around the erased text.
-export function fillInpaint(R, G, B, mask, w, h, mode = 'auto', strength = 50, baseRounds = 4) {
+export function fillInpaint(R, G, B, mask, w, h, mode = 'auto', strength = 50, baseRounds = 4, srcR = null, srcG = null, srcB = null) {
   try {
-    const m = ['auto', 'flat', 'gradient', 'texture', 'edge', 'adaptive'].includes(mode) ? mode : 'auto';
+    const m = ['auto', 'flat', 'gradient', 'texture', 'edge', 'adaptive', 'patch', 'lineart', 'smart'].includes(mode) ? mode : 'auto';
     const st = analyzeRing(R, G, B, mask, w, h);
     if (!st) return;
     let use = m;
@@ -479,6 +479,48 @@ export function fillInpaint(R, G, B, mask, w, h, mode = 'auto', strength = 50, b
       peelFill(R, G, B, m2, w, h, 2);
       return;
     }
+    if (use === 'patch') {
+      texturePatchInpaint(R, G, B, mask, w, h, 5, 14);
+      return;
+    }
+    if (use === 'lineart') {
+      const m2 = Uint8Array.from(mask);
+      const filled = directionalFill(R, G, B, mask, w, h);
+      for (let i = 0; i < n; i++) if (filled[i]) m2[i] = 0;
+      peelFill(R, G, B, m2, w, h, 2);
+      // Phase 4.1: prefer source-aware line detection when the original
+      // (pre-fill) image is available, so diagonal/curved lines that cross
+      // the mask can be recovered from outside-mask evidence.
+      if (srcR && srcG && srcB) {
+        const lm = detectLinesFromSource2(mask, srcR, srcG, srcB, w, h);
+        for (let i = 0; i < n; i++) {
+          if (!mask[i] || !lm[i]) continue;
+          // Restore the original line colour (these are confirmed linework
+          // components crossing the mask). Clamp to keep edges soft.
+          R[i] = srcR[i];
+          G[i] = srcG[i];
+          B[i] = srcB[i];
+        }
+      } else {
+        preserveLineArt(R, G, B, mask, w, h);
+      }
+      return;
+    }
+    if (use === 'smart') {
+      const bg = analyzeBackground(R, G, B, mask, w, h);
+      // If the classifier is not confident, fall back to the Phase 3 auto
+      // behaviour instead of committing to a possibly wrong mode.
+      let pick = bg.confidence >= 0.65 ? bg.type : 'auto';
+      if (pick === 'flat') pick = 'flat';
+      else if (pick === 'gradient') pick = 'gradient';
+      else if (pick === 'lineart') pick = 'lineart';
+      else if (pick === 'texture' || pick === 'complex') pick = (bg.hasTexture ? 'patch' : 'texture');
+      else pick = 'edge';
+      if (pick !== 'smart') {
+        fillInpaint(R, G, B, mask, w, h, pick, strength, baseRounds);
+        return;
+      }
+    }
     // texture (and gradient fallback): inward peel diffusion. The strength
     // slider adds smoothing rounds for a softer blend.
     const rounds = Math.max(1, Math.round((Number(baseRounds) || 4) + s / 25));
@@ -487,4 +529,464 @@ export function fillInpaint(R, G, B, mask, w, h, mode = 'auto', strength = 50, b
     // Never let an inpaint error break the page: fall back to plain diffusion.
     try { peelFill(R, G, B, mask, w, h, 2); } catch {}
   }
+}
+
+/* =========================================================
+   Phase 4 — advanced helpers (additive).
+   ========================================================= */
+
+export function colorDist(a, b) {
+  const dr = a[0] - b[0];
+  const dg = a[1] - b[1];
+  const db = a[2] - b[2];
+  return Math.sqrt(dr * dr + dg * dg + db * db);
+}
+
+export function detectLines(R, G, B, w, h, darkThreshold = 90, minRun = 3) {
+  const n = w * h;
+  const lum = new Float32Array(n);
+  for (let i = 0; i < n; i++) lum[i] = (R[i] + G[i] + B[i]) / 3;
+  const isDark = (i) => lum[i] < darkThreshold;
+  const out = new Uint8Array(n);
+  const dirs = [[1, 0], [0, 1], [1, 1], [1, -1], [2, 1], [1, 2], [2, -1], [1, -2]];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!isDark(i)) continue;
+      for (const [dx, dy] of dirs) {
+        let run = 1;
+        for (let s = 1; s <= minRun + 2; s++) {
+          const xx = x + dx * s, yy = y + dy * s;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+          if (!isDark(yy * w + xx)) break;
+          run++;
+        }
+        for (let s = 1; s <= minRun + 2; s++) {
+          const xx = x - dx * s, yy = y - dy * s;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+          if (!isDark(yy * w + xx)) break;
+          run++;
+        }
+        if (run >= minRun * 2 + 1) {
+          const px = -dy, py = dx;
+          let spread = 1;
+          for (let s = 1; s <= 2; s++) {
+            const xx = x + px * s, yy = y + py * s;
+            if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+            if (isDark(yy * w + xx)) spread++;
+            else break;
+          }
+          for (let s = 1; s <= 2; s++) {
+            const xx = x - px * s, yy = y - py * s;
+            if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+            if (isDark(yy * w + xx)) spread++;
+            else break;
+          }
+          if (spread <= 6) { out[i] = 1; break; }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function texturePatchInpaint(R, G, B, mask, w, h, patchSize = 5, searchRadius = 14) {
+  const n = w * h;
+  const known = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (!mask[i]) known[i] = 1;
+  const bb = maskBounds(mask, w, h);
+  if (!bb.count) return;
+  const half = (patchSize - 1) >> 1;
+  const minKnown = Math.max(3, Math.floor(patchSize * patchSize * 0.25));
+  const passes = 2;
+  for (let pass = 0; pass < passes; pass++) {
+    for (let y = bb.y0; y <= bb.y1; y++) {
+      for (let x = bb.x0; x <= bb.x1; x++) {
+        const i = y * w + x;
+        if (!mask[i] || known[i]) continue;
+        let bestCost = Infinity;
+        let bestIdx = -1;
+        const cx0 = Math.max(0, x - searchRadius);
+        const cx1 = Math.min(w - 1, x + searchRadius);
+        const cy0 = Math.max(0, y - searchRadius);
+        const cy1 = Math.min(h - 1, y + searchRadius);
+        for (let cy = cy0; cy <= cy1; cy++) {
+          for (let cx = cx0; cx <= cx1; cx++) {
+            const cidx = cy * w + cx;
+            if (!known[cidx]) continue;
+            let cost = 0;
+            let cnt = 0;
+            for (let dy = -half; dy <= half; dy++) {
+              for (let dx = -half; dx <= half; dx++) {
+                const tx = x + dx, ty = y + dy;
+                if (tx < 0 || ty < 0 || tx >= w || ty >= h) continue;
+                const cx2 = cx + dx, cy2 = cy + dy;
+                if (cx2 < 0 || cy2 < 0 || cx2 >= w || cy2 >= h) continue;
+                const tidx = ty * w + tx;
+                const cidx2 = cy2 * w + cx2;
+                if (!known[cidx2]) continue;
+                if (tidx !== i && !known[tidx]) continue;
+                const dr = R[tidx] - R[cidx2];
+                const dg = G[tidx] - G[cidx2];
+                const db = B[tidx] - B[cidx2];
+                cost += dr * dr + dg * dg + db * db;
+                cnt++;
+              }
+            }
+            if (cnt < minKnown) continue;
+            const avg = cost / cnt;
+            if (avg < bestCost) { bestCost = avg; bestIdx = cidx; }
+          }
+        }
+        if (bestIdx >= 0) {
+          R[i] = R[bestIdx];
+          G[i] = G[bestIdx];
+          B[i] = B[bestIdx];
+          known[i] = 1;
+        } else {
+          let bestD = Infinity, bi = -1;
+          for (let yy = Math.max(0, y - 4); yy <= Math.min(h - 1, y + 4); yy++) {
+            for (let xx = Math.max(0, x - 4); xx <= Math.min(w - 1, x + 4); xx++) {
+              const j = yy * w + xx;
+              if (!known[j]) continue;
+              const d = (xx - x) * (xx - x) + (yy - y) * (yy - y);
+              if (d < bestD) { bestD = d; bi = j; }
+            }
+          }
+          if (bi >= 0) {
+            R[i] = R[bi]; G[i] = G[bi]; B[i] = B[bi]; known[i] = 1;
+          }
+        }
+      }
+    }
+  }
+  const tmpR = new Float32Array(n), tmpG = new Float32Array(n), tmpB = new Float32Array(n);
+  tmpR.set(R); tmpG.set(G); tmpB.set(B);
+  for (let y = Math.max(1, bb.y0); y <= Math.min(h - 2, bb.y1); y++) {
+    for (let x = Math.max(1, bb.x0); x <= Math.min(w - 2, bb.x1); x++) {
+      const i = y * w + x;
+      if (!mask[i]) continue;
+      R[i] = (tmpR[i] * 4 + tmpR[i - 1] + tmpR[i + 1] + tmpR[i - w] + tmpR[i + w]) / 8;
+      G[i] = (tmpG[i] * 4 + tmpG[i - 1] + tmpG[i + 1] + tmpG[i - w] + tmpG[i + w]) / 8;
+      B[i] = (tmpB[i] * 4 + tmpB[i - 1] + tmpB[i + 1] + tmpB[i - w] + tmpB[i + w]) / 8;
+    }
+  }
+}
+
+export function preserveLineArt(R, G, B, mask, w, h) {
+  const lines = detectLines(R, G, B, w, h, 100, 3);
+  const bb = maskBounds(mask, w, h);
+  if (!bb.count) return;
+  for (let y = bb.y0; y <= bb.y1; y++) {
+    for (let x = bb.x0; x <= bb.x1; x++) {
+      const i = y * w + x;
+      if (!mask[i] || !lines[i]) continue;
+      let sr = 0, sg = 0, sb = 0, cnt = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dy) continue;
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          const j = yy * w + xx;
+          if (mask[j]) continue;
+          const l = (R[j] + G[j] + B[j]) / 3;
+          if (l < 110) { sr += R[j]; sg += G[j]; sb += B[j]; cnt++; }
+        }
+      }
+      if (cnt > 0) {
+        R[i] = (R[i] + sr / cnt) / 2;
+        G[i] = (G[i] + sg / cnt) / 2;
+        B[i] = (B[i] + sb / cnt) / 2;
+      }
+    }
+  }
+}
+
+export function analyzeBackground(R, G, B, mask, w, h) {
+  const st = analyzeRing(R, G, B, mask, w, h);
+  if (!st) return { type: 'flat', confidence: 0.5, hasTexture: false, hasLines: false, std: 0, lineDensity: 0 };
+  const bb = maskBounds(mask, w, h);
+  const x0 = Math.max(0, bb.x0 - 6), x1 = Math.min(w - 1, bb.x1 + 6);
+  const y0 = Math.max(0, bb.y0 - 6), y1 = Math.min(h - 1, bb.y1 + 6);
+  let hiVar = 0, totalW = 0;
+  for (let y = y0 + 2; y <= y1 - 2; y += 3) {
+    for (let x = x0 + 2; x <= x1 - 2; x += 3) {
+      const i = y * w + x;
+      if (mask[i]) continue;
+      let s = 0, sq = 0, c = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const j = (y + dy) * w + (x + dx);
+          if (j < 0 || j >= w * h) continue;
+          if (mask[j]) continue;
+          const v = (R[j] + G[j] + B[j]) / 3;
+          s += v; sq += v * v; c++;
+        }
+      }
+      if (!c) continue;
+      const mean = s / c;
+      const varc = sq / c - mean * mean;
+      totalW++;
+      if (varc >= 100) hiVar++;
+    }
+  }
+  const textureRatio = totalW ? hiVar / totalW : 0;
+  const hasTexture = textureRatio > 0.25;
+  const lines = detectLines(R, G, B, w, h, 90, 3);
+  let lineCnt = 0, ringCnt = 0;
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const i = y * w + x;
+      if (mask[i]) continue;
+      ringCnt++;
+      if (lines[i]) lineCnt++;
+    }
+  }
+  const lineDensity = ringCnt ? lineCnt / ringCnt : 0;
+  // Light linework on dark backgrounds (inverted polarity).
+  // Only evaluated when the ring is dark, to avoid false positives on
+  // bright (white) backgrounds.
+  const ringMeanLum = (st.mean[0] + st.mean[1] + st.mean[2]) / 3;
+  let lightLineCnt = 0;
+  if (ringMeanLum < 100) {
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const i = y * w + x;
+      if (mask[i]) continue;
+      const v = (R[i] + G[i] + B[i]) / 3;
+      // a light line pixel: bright, with bright neighbours forming a run
+      if (v < 165) continue;
+      let run = 1;
+      // horizontal run
+      for (let s = 1; s < 6; s++) {
+        const j = y * w + (x + s);
+        if (x + s > x1) break;
+        if (mask[j]) break;
+        if ((R[j] + G[j] + B[j]) / 3 < 165) break;
+        run++;
+      }
+      for (let s = 1; s < 6; s++) {
+        const j = y * w + (x - s);
+        if (x - s < x0) break;
+        if (mask[j]) break;
+        if ((R[j] + G[j] + B[j]) / 3 < 165) break;
+        run++;
+      }
+      if (run >= 7) lightLineCnt++;
+    }
+  }
+  }
+  const lightLineDensity = ringCnt ? lightLineCnt / ringCnt : 0;
+  const hasLines = lineDensity > 0.03 || lightLineDensity > 0.03;
+  const totalLineDensity = Math.max(lineDensity, lightLineDensity);
+  const meanLum = (st.mean[0] + st.mean[1] + st.mean[2]) / 3;
+  let type = 'flat';
+  let confidence = 0.5;
+  if (st.std < 4) { type = 'flat'; confidence = 0.9; }
+  else if (st.plane[0] && st.resid < 6) { type = 'gradient'; confidence = 0.85; }
+  else if (hasLines && (meanLum > 120 || lightLineDensity > 0.03) && (meanLum > 150 || totalLineDensity > 0.2 || lightLineDensity > 0.03)) { type = 'lineart'; confidence = 0.7; }
+  else if (st.std > 40) { type = 'complex'; confidence = 0.6; }
+  else if (hasTexture || (st.std >= 9 && st.std < 25)) { type = 'texture'; confidence = 0.65; }
+  else { type = 'edge'; confidence = 0.6; }
+  return { type, confidence, hasTexture, hasLines, std: st.std, lineDensity: totalLineDensity, resid: st.resid, lightLineDensity };
+}
+
+// Phase 4.1: detect line pixels from the ORIGINAL (pre-fill) image.
+// A masked pixel is treated as linework when it is dark in the source AND the
+// dark region continues to dark pixels outside the mask on BOTH sides along
+// some direction (so confined text strokes are excluded).
+export function detectLinesFromSource(mask, srcR, srcG, srcB, w, h, darkThreshold = 100, maxStep = Math.max(w, h)) {
+  const n = w * h;
+  const lum = new Float32Array(n);
+  for (let i = 0; i < n; i++) lum[i] = (srcR[i] + srcG[i] + srcB[i]) / 3;
+  const isDark = (i) => lum[i] < darkThreshold;
+  const out = new Uint8Array(n);
+  const dirs = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,-1],[1,-1],[-1,1]];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!mask[i] || !isDark(i)) continue;
+      for (const [dx, dy] of dirs) {
+        // walk positive
+        let posOutside = false;
+        for (let s = 1; s <= maxStep; s++) {
+          const xx = x + dx * s, yy = y + dy * s;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+          const j = yy * w + xx;
+          if (!mask[j]) { posOutside = isDark(j); break; }
+          if (!isDark(j)) break;
+        }
+        if (!posOutside) continue;
+        // walk negative
+        let negOutside = false;
+        for (let s = 1; s <= maxStep; s++) {
+          const xx = x - dx * s, yy = y - dy * s;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+          const j = yy * w + xx;
+          if (!mask[j]) { negOutside = isDark(j); break; }
+          if (!isDark(j)) break;
+        }
+        if (negOutside) { out[i] = 1; break; }
+      }
+    }
+  }
+  return out;
+}
+
+// Phase 4.1: smart-mask helpers (pure functions for app.js to use).
+// Euclidean distance between two RGB colours (already have colorDist; alias).
+export function euclidColor(a, b) {
+  return colorDist(a, b);
+}
+// Adaptive tolerance for ink detection given local background spread.
+export function adaptiveTolerance(bgStd, base = 40, k = 0.6) {
+  return Math.round(base + (bgStd || 0) * k);
+}
+// Median of a small list of numbers (for local ring median).
+export function median(arr) {
+  if (!arr || !arr.length) return 0;
+  const s = arr.slice().sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+// Local ring median colour around the mask (returns [r,g,b]).
+export function ringMedianColor(R, G, B, mask, w, h) {
+  const bb = maskBounds(mask, w, h);
+  if (!bb.count) return [128, 128, 128];
+  const xs = Math.max(0, bb.x0 - 2), xe = Math.min(w - 1, bb.x1 + 2);
+  const ys = Math.max(0, bb.y0 - 2), ye = Math.min(h - 1, bb.y1 + 2);
+  const rs = [], gs = [], bs = [];
+  for (let y = ys; y <= ye; y++) {
+    for (let x = xs; x <= xe; x++) {
+      const i = y * w + x;
+      if (mask[i]) continue;
+      // ring pixel: a non-masked pixel within 2 px of a masked pixel
+      let touch = false;
+      for (let dy = -2; dy <= 2 && !touch; dy += 2) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= h) continue;
+        const row = yy * w;
+        for (let dx = -2; dx <= 2; dx += 2) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= w) continue;
+          if (mask[row + xx]) { touch = true; break; }
+        }
+      }
+      if (touch) { rs.push(R[i]); gs.push(G[i]); bs.push(B[i]); }
+    }
+  }
+  return [median(rs), median(gs), median(bs)];
+}
+
+// Phase 4.1 (rev2): flood-fill connected component approach for source-aware
+// line detection. Handles arbitrary shapes (diagonal, curved) that the
+// straight-direction method misses. A masked dark pixel is treated as linework
+// when its dark connected component (8-connectivity) reaches outside the mask
+// AND is large enough (span or area) to be a line rather than a text glyph.
+export function detectLinesFromSource2(mask, srcR, srcG, srcB, w, h, darkThreshold = 100) {
+  const n = w * h;
+  const lum = new Float32Array(n);
+  for (let i = 0; i < n; i++) lum[i] = (srcR[i] + srcG[i] + srcB[i]) / 3;
+  const isDark = (i) => lum[i] < darkThreshold;
+  const visited = new Uint8Array(n);
+  const out = new Uint8Array(n);
+  // 8-neighbour offsets
+  const nbr = [-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1];
+  const nbrOk = (i, k) => {
+    const x = i % w;
+    if (k === 0 || k === 3 || k === 5) { if (x === 0) return false; }
+    if (k === 2 || k === 4 || k === 7) { if (x === w - 1) return false; }
+    const j = i + nbr[k];
+    return j >= 0 && j < n;
+  };
+  for (let start = 0; start < n; start++) {
+    if (visited[start] || !isDark(start)) continue;
+    // flood fill this component
+    const comp = [];
+    const stack = [start];
+    visited[start] = 1;
+    let touchesMask = false, touchesOutside = false;
+    let minX = w, maxX = 0, minY = h, maxY = 0;
+    let hasMaskPixel = false;
+    while (stack.length) {
+      const i = stack.pop();
+      comp.push(i);
+      const x = i % w, y = (i / w) | 0;
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (mask[i]) { touchesMask = true; hasMaskPixel = true; }
+      else { touchesOutside = true; }
+      for (let k = 0; k < 8; k++) {
+        if (!nbrOk(i, k)) continue;
+        const j = i + nbr[k];
+        if (visited[j] || !isDark(j)) continue;
+        visited[j] = 1;
+        stack.push(j);
+      }
+    }
+    // classify: must touch both mask and outside, and be large (line-like)
+    const spanX = maxX - minX + 1;
+    const spanY = maxY - minY + 1;
+    const area = comp.length;
+    const isLine = touchesMask && touchesOutside && (area > 200 || spanX > 60 || spanY > 60);
+    if (!isLine) continue;
+    for (const i of comp) {
+      if (!mask[i]) continue;
+      // thickness check: only restore THIN parts of the component (lines),
+      // not thick text blobs that happen to be connected to a line.
+      const x = i % w, y = (i / w) | 0;
+      // for each of 4 axes, measure dark run length through i
+      let minRun = 1e9;
+      let maxRun = 0;
+      const axes = [[1,0],[0,1],[1,1],[1,-1],[2,1],[1,2],[2,-1],[1,-2]];
+      for (const [dx, dy] of axes) {
+        let run = 1;
+        // positive
+        for (let s = 1; s < 8; s++) {
+          const xx = x + dx * s, yy = y + dy * s;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+          if (!isDark(yy * w + xx)) break;
+          run++;
+        }
+        // negative
+        for (let s = 1; s < 8; s++) {
+          const xx = x - dx * s, yy = y - dy * s;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+          if (!isDark(yy * w + xx)) break;
+          run++;
+        }
+        if (run < minRun) minRun = run;
+        // long run along this axis (for line-likeness), up to 40 steps
+        let longRun = 1;
+        for (let s = 1; s < 40; s++) {
+          const xx = x + dx * s, yy = y + dy * s;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+          if (!isDark(yy * w + xx)) break;
+          longRun++;
+        }
+        for (let s = 1; s < 40; s++) {
+          const xx = x - dx * s, yy = y - dy * s;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+          if (!isDark(yy * w + xx)) break;
+          longRun++;
+        }
+        if (longRun > maxRun) maxRun = longRun;
+      }
+      if (minRun <= 7) {
+        // local density check: thin lines have few dark neighbours; text
+        // strokes are dense. Skip dense pixels to avoid restoring glyphs.
+        let dens = 0;
+        for (let dy = -2; dy <= 2; dy++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            const xx = x + dx, yy = y + dy;
+            if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+            if (isDark(yy * w + xx)) dens++;
+          }
+        }
+        const densLimit = (spanX >= 120 || spanY >= 120) ? 14 : 10;
+      if (dens <= densLimit && minRun <= 7) out[i] = 1;
+      }
+    }
+  }
+  return out;
 }

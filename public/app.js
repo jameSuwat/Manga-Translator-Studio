@@ -1,4 +1,4 @@
-import { peelFill, fillInpaint, dilateMask } from './clean-engine.js';
+import { peelFill, fillInpaint, dilateMask, euclidColor, adaptiveTolerance, ringMedianColor } from './clean-engine.js';
 
 const FONT_STACK = '"Noto Sans Thai", "Leelawadee UI", "Sarabun", "Segoe UI", Tahoma, sans-serif';
 const FONT_STACKS = {
@@ -1012,7 +1012,43 @@ function inpaintRegion(ctx, r, srcCanvas = null) {
       }
     }
     if (!inkColors.length) addInk('#000000');
-    const nearAny = (j, tol) => inkColors.some((c) => Math.abs(d[j] - c[0]) < tol && Math.abs(d[j + 1] - c[1]) < tol && Math.abs(d[j + 2] - c[2]) < tol);
+    // --- Phase 4.2 Smart Mask Detection ---
+    // Build temporary source arrays from the window so background statistics
+    // can be computed before the mask exists.
+    const _n = w * h;
+    const _srcR = new Float32Array(_n);
+    const _srcG = new Float32Array(_n);
+    const _srcB = new Float32Array(_n);
+    for (let i = 0; i < _n; i++) { const j = i * 4; _srcR[i] = d[j]; _srcG[i] = d[j + 1]; _srcB[i] = d[j + 2]; }
+    // Poly mask = the text area; ring around it is the background.
+    const _polyMask = new Uint8Array(_n);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (pointInPoly(x + 0.5, y + 0.5, poly)) _polyMask[y * w + x] = 1;
+      }
+    }
+    let _ringStd = 40;
+    let _ringInfo = null;
+    try { _ringInfo = analyzeRing(_srcR, _srcG, _srcB, _polyMask, w, h); } catch {}
+    if (_ringInfo) _ringStd = _ringInfo.std || _ringStd;
+    const _ringMedian = ringMedianColor(_srcR, _srcG, _srcB, _polyMask, w, h);
+    const _ringMedLum = (_ringMedian[0] + _ringMedian[1] + _ringMedian[2]) / 3;
+    // Ink specs: each ink colour with its own tolerance. Shadow and glow
+    // colours are added so their pixels are also masked.
+    const _inkSpecs = [];
+    const _baseTol = adaptiveTolerance(_ringStd, 40, 0.6);
+    for (const c of inkColors) _inkSpecs.push({ color: c, tol: _baseTol });
+    const _shadowTol = adaptiveTolerance(_ringStd, 45, 0.7);
+    const _glowTol = adaptiveTolerance(_ringStd, 45, 0.7);
+    for (const c of inkColors) {
+      // shadow colour = ink*0.45 + bg*0.55
+      const sh = [Math.round(c[0] * 0.45 + _ringMedian[0] * 0.55), Math.round(c[1] * 0.45 + _ringMedian[1] * 0.55), Math.round(c[2] * 0.45 + _ringMedian[2] * 0.55)];
+      _inkSpecs.push({ color: sh, tol: _shadowTol });
+      // glow colour = ink + 0.35*(255-ink)
+      const gl = [Math.round(c[0] + 0.35 * (255 - c[0])), Math.round(c[1] + 0.35 * (255 - c[1])), Math.round(c[2] + 0.35 * (255 - c[2]))];
+      _inkSpecs.push({ color: gl, tol: _glowTol });
+    }
+    const nearAny = (j) => _inkSpecs.some((spec) => euclidColor([d[j], d[j + 1], d[j + 2]], spec.color) <= spec.tol);
     const corners = [
       [r.box.x, r.box.y], [r.box.x + r.box.w, r.box.y],
       [r.box.x + r.box.w, r.box.y + r.box.h], [r.box.x, r.box.y + r.box.h],
@@ -1030,20 +1066,42 @@ function inpaintRegion(ctx, r, srcCanvas = null) {
         // outline), so the background between and around letters stays
         // untouched and the clean result blends in smoothly.
         let m = false;
-        // Effects (glow / SFX / signs) also mask only the letter-colour
-        // pixels, same as normal bubbles.
-        const tol = Math.round(40 + (Number(state.clean.strength) || 50) * 0.3);
         if (inPoly) {
           const j = (y * w + x) * 4;
-          if (nearAny(j, tol)) m = true;
+          if (nearAny(j)) m = true;
         }
         if (!m && x >= bx0 && x <= bx1 && y >= by0 && y <= by1) {
           const j = (y * w + x) * 4;
-          if (nearAny(j, tol)) m = true;
+          if (nearAny(j)) m = true;
         }
         if (m) { mask[y * w + x] = 1; masked++; }
       }
     }
+    // Phase 4.2: Anti-aliasing edge band. Mask pixels within 2 px of an
+    // already-masked pixel whose luminance differs from the ring median by
+    // more than the adaptive tolerance.
+    const _aaTol = adaptiveTolerance(_ringStd, 30, 0.5);
+    const _edgeBand = new Uint8Array(_n);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (mask[i]) continue;
+        // within 2px of a masked pixel?
+        let near = false;
+        for (let dy = -2; dy <= 2 && !near; dy++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            const xx = x + dx, yy = y + dy;
+            if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+            if (mask[yy * w + xx]) { near = true; break; }
+          }
+        }
+        if (!near) continue;
+        const j = i * 4;
+        const lum = (d[j] + d[j + 1] + d[j + 2]) / 3;
+        if (Math.abs(lum - _ringMedLum) > _aaTol) { _edgeBand[i] = 1; }
+      }
+    }
+    for (let i = 0; i < _n; i++) { if (_edgeBand[i]) { mask[i] = 1; masked++; } }
     // If colour detection found almost nothing (e.g. low-contrast text), fall
     // back to cleaning the whole text block so no glyphs are left behind.
     if (masked < Math.max(10, Math.round(polyAreaPx * 0.01))) {
@@ -1059,9 +1117,17 @@ function inpaintRegion(ctx, r, srcCanvas = null) {
     // Grow the mask a little to swallow anti-aliased edges and glow halos.
     // The strength slider adds or removes a few extra pixels around letters.
     // Two-buffer dilation instead of copying the mask on every pass.
+    const _preDilateMask = Uint8Array.from(mask);
+    const _preDilateArea = masked;
     mask = dilateMask(mask, w, h, dil);
     masked = 0;
     for (let i = 0; i < mask.length; i++) if (mask[i]) masked++;
+    // Phase 4.2: cap mask expansion to 2x the pre-dilation area.
+    if (_preDilateArea > 0 && masked > _preDilateArea * 2) {
+      mask = _preDilateMask;
+      masked = _preDilateArea;
+      try { console.warn('Smart Mask: expansion capped to 2x (kept original mask)'); } catch {}
+    }
 
     const n = w * h;
     const R = new Float32Array(n);
@@ -1084,9 +1150,13 @@ function inpaintRegion(ctx, r, srcCanvas = null) {
       if (mask[i]) { R[i] = ar; G[i] = ag; B[i] = ab; }
       else { R[i] = d[j]; G[i] = d[j + 1]; B[i] = d[j + 2]; }
     }
+    // Phase 4.1: keep the original (pre-fill) pixel data so source-aware
+    // line detection can run for the 'lineart' mode.
+    const srcR = new Float32Array(n), srcG = new Float32Array(n), srcB = new Float32Array(n);
+    for (let i = 0; i < n; i++) { const j = i * 4; srcR[i] = d[j]; srcG[i] = d[j + 1]; srcB[i] = d[j + 2]; }
     // Fill the erased pixels with the mode picked in the Cleaning settings
     // (auto / flat / gradient / texture / edge / adaptive).
-    fillInpaint(R, G, B, mask, w, h, state.clean.mode, strength, glowLike ? 7 : 4);
+    fillInpaint(R, G, B, mask, w, h, state.clean.mode, strength, glowLike ? 7 : 4, srcR, srcG, srcB);
     for (let i = 0; i < n; i++) {
       if (!mask[i]) continue;
       const j = i * 4;
@@ -1313,7 +1383,9 @@ function inpaintRect(ctx, box, srcCanvas = null) {
       if (mask[i]) { R[i] = ar; G[i] = ag; B[i] = ab; }
       else { R[i] = d[j]; G[i] = d[j + 1]; B[i] = d[j + 2]; }
     }
-    fillInpaint(R, G, B, mask, w, h, state.clean.mode, state.clean.strength);
+    const srcR2 = new Float32Array(n), srcG2 = new Float32Array(n), srcB2 = new Float32Array(n);
+    for (let i = 0; i < n; i++) { const j = i * 4; srcR2[i] = d[j]; srcG2[i] = d[j + 1]; srcB2[i] = d[j + 2]; }
+    fillInpaint(R, G, B, mask, w, h, state.clean.mode, state.clean.strength, 4, srcR2, srcG2, srcB2);
     for (let y = ry; y < ry + rh; y++) {
       for (let x = rx; x < rx + rw; x++) {
         const i = y * w + x;
@@ -5482,7 +5554,9 @@ async function applyMaskClean(page, maskCanvas, onProgress, isCancelled) {
           if (mask[i]) { R[i] = ar; G[i] = ag; B[i] = ab; }
           else { R[i] = d[j]; G[i] = d[j + 1]; B[i] = d[j + 2]; }
         }
-        fillInpaint(R, G, B, mask, w, h, state.clean.mode, strength);
+        const srcR3 = new Float32Array(n), srcG3 = new Float32Array(n), srcB3 = new Float32Array(n);
+        for (let i = 0; i < n; i++) { const j = i * 4; srcR3[i] = d[j]; srcG3[i] = d[j + 1]; srcB3[i] = d[j + 2]; }
+        fillInpaint(R, G, B, mask, w, h, state.clean.mode, strength, 4, srcR3, srcG3, srcB3);
         // Write back the tile core only; margin pixels stay as they were.
         const rx0 = cx0 - x0;
         const ry0 = cy0 - y0;
