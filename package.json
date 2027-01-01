@@ -6,6 +6,8 @@
   "description": "Manga / manhwa translator studio: upload pages, AI finds bubbles and translates to Thai, browser-side clean engine with mask editor, before/after preview, export PNG/ZIP/long image. Runs locally or on Vercel.",
   "scripts": {
     "build": "node scripts/build-vendor.mjs",
+    "test": "node --test \"tests/*.test.mjs\"",
+    "test:e2e": "playwright test",
     "prestart": "node scripts/build-vendor.mjs",
     "start": "node server.js",
     "vercel-build": "node scripts/build-vendor.mjs"
@@ -17,5 +19,9 @@
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "jszip": "^3.10.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "pngjs": "^7.0.0"
   }
 }

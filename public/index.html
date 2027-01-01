@@ -118,6 +118,10 @@
           <button id="redoBtn" class="round-btn" type="button" title="Redo — ทำซ้ำการแก้ไขที่เพิ่งย้อน (Ctrl+Y)" disabled>
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14l5-5-5-5"/><path d="M20 9H9a5 5 0 000 10h3"/></svg>
           </button>
+          <div class="mode-switch" role="group" aria-label="โหมดแก้ไข">
+            <button id="modeCleanBtn" class="mode-btn" type="button" aria-pressed="false" title="โหมดคลีน: สร้าง/เลือก/ย้าย/ปรับ Cleaning Box">โหมดคลีน</button>
+            <button id="modeTextBtn" class="mode-btn active" type="button" aria-pressed="true" title="โหมดจัดข้อความ: สร้าง/แก้ Text Box">โหมดจัดข้อความ</button>
+          </div>
           <div class="zoom-box" role="group" aria-label="ย่อขยาย">
             <button id="zoomOut" type="button" title="ย่อ">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6"/></svg>
@@ -270,6 +274,36 @@
               <input id="sizeRange" type="range" min="40" max="200" step="5" value="100">
             </label>
             <label class="bt-row">
+              <span>ขนาดตัวอักษร (Font Size) <output id="bubbleFontSizeVal">14px</output></span>
+              <input id="bubbleFontSize" type="range" min="8" max="36" step="1" value="14">
+            </label>
+            <label class="bt-row">
+              <span>จัดตำแหน่งข้อความ</span>
+              <select id="bubbleAlign">
+                <option value="center">กึ่งกลาง</option>
+                <option value="left">ชิดซ้าย</option>
+                <option value="right">ชิดขวา</option>
+              </select>
+            </label>
+            <label class="bt-row">
+              <span>การตัดคำ (Text Wrapping)</span>
+              <select id="bubbleWrap">
+                <option value="word">ตัดตามคำ (Word Wrap)</option>
+                <option value="grapheme">ตัดทุกตัวอักษร (Grapheme Wrap)</option>
+                <option value="nowrap">ไม่ตัดอัตโนมัติ (Manual Line Break)</option>
+              </select>
+            </label>
+            <label class="bt-row">
+              <span>ระยะบรรทัด (Line Height) <output id="bubbleLineHeightVal">1.3</output></span>
+              <input id="bubbleLineHeight" type="range" min="0.8" max="2.5" step="0.05" value="1.3">
+              <button id="bubbleLineHeightReset" class="btn ghost bt-mini" type="button" title="รีเซ็ตระยะบรรทัดเป็นค่าเริ่มต้น 1.3">รีเซ็ต 1.3</button>
+            </label>
+            <label class="bt-row bt-check">
+              <input id="bubbleAutoFit" type="checkbox">
+              <span>Auto Fit — ย่อ/ขยายตัวอักษรให้พอดีกล่องอัตโนมัติ (ค่าเริ่มต้น: ปิด)</span>
+            </label>
+            <div id="textOverflowWarn" class="overflow-warn" hidden></div>
+            <label class="bt-row">
               <span>เลื่อนซ้าย–ขวา <output id="offXVal">0</output></span>
               <input id="offXRange" type="range" min="-35" max="35" step="1" value="0">
             </label>
@@ -314,6 +348,8 @@
               <button id="bubbleImgClearBtn" class="btn ghost" type="button" hidden>ลบรูป</button>
               <button id="bubbleResetBtn" class="btn ghost" type="button">รีเซ็ตเอียง</button>
               <button id="bubbleRecleanBtn" class="btn ghost" type="button" title="คลีนพื้นหลังของกล่องใหม่ให้เข้ากับตำแหน่งปัจจุบัน (สีไม่เพี้ยน)">เริ่มคลีนใหม่</button>
+              <button id="textUndoBtn" class="btn ghost" type="button" title="Undo ข้อความเท่านั้น (ไม่ย้อน Cleaning)">Undo ข้อความ</button>
+              <button id="textRedoBtn" class="btn ghost" type="button" title="Redo ข้อความเท่านั้น">Redo ข้อความ</button>
               <button id="cleanBubbleBtn" class="btn ghost" type="button" title="ลากกรอบบนรูปเพื่อคลีนข้อความที่ AI จับไม่ครบ">คลีนเอง</button>
               <input id="bubbleImgInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
             </div>
@@ -351,6 +387,33 @@
           <div class="pane-row">
             <button id="recleanPageBtn" class="btn ghost" type="button" title="คลีนกล่องทุกใบในหน้าด้วยโหมดที่เลือก">เริ่มคลีนหน้าใหม่</button>
             <button id="revertCleanBtn" class="btn ghost" type="button" title="คืนภาพก่อนถูกคลีนด้วย Mask Editor">คืนค่าภาพก่อนคลีน</button>
+          </div>
+          <div class="pane-row">
+            <button id="cleanUndoBtn" class="btn ghost" type="button" title="Undo เฉพาะ Cleaning (ไม่ย้อนข้อความ)">Undo คลีน</button>
+            <button id="cleanRedoBtn" class="btn ghost" type="button" title="Redo เฉพาะ Cleaning">Redo คลีน</button>
+          </div>
+          <div class="scard" id="cleanBoxPanel" hidden>
+            <div class="mem-head"><strong>Cleaning Box ที่เลือก</strong><span class="bl-tag" id="cleanBoxStatus">-</span></div>
+            <div class="cb-info" id="cleanBoxInfo"></div>
+            <div class="pane-row">
+              <button id="applySelectedCleanBtn" class="btn ghost" type="button" title="คลีน Cleaning Box นี้และบันทึกผลลง Cleaning Layer">คลีนกล่องนี้</button>
+              <button id="previewSelectedCleanBtn" class="btn ghost" type="button" title="ดูตัวอย่างก่อน/หลังของ Cleaning Box นี้ (ไม่บันทึก)">ดูตัวอย่าง</button>
+            </div>
+            <div class="pane-row">
+              <button id="revertSelectedCleanBtn" class="btn ghost" type="button" title="คืนค่า Cleaning Box นี้เป็นภาพก่อนคลีน">คืนค่ากล่องนี้</button>
+              <button id="deleteSelectedCleanBtn" class="btn ghost" type="button" title="ลบ Cleaning Box นี้ (ไม่ลบข้อความ)">ลบกล่องคลีน</button>
+            </div>
+            <div class="pane-row">
+              <button id="editCleanPolyBtn" class="btn ghost" type="button" title="แก้รูปทรง Polygon ของ Cleaning Box">แก้ Polygon</button>
+              <button id="addCleanVertexBtn" class="btn ghost" type="button" title="เพิ่มจุดบนขอบ Polygon (หรือคลิกบนขอบ Polygon ในโหมดแก้ Polygon)">เพิ่มจุด Polygon</button>
+              <button id="removeCleanVertexBtn" class="btn ghost" type="button" title="ลบจุดที่เลือกบน Polygon">ลบจุดที่เลือก</button>
+              <button id="resetCleanPolyBtn" class="btn ghost" type="button" title="รีเซ็ต Polygon เป็นสี่เหลี่ยม">รีเซ็ต Polygon</button>
+              <button id="editCleanMaskBtn" class="btn ghost" type="button" title="เปิด Mask Editor เฉพาะกรอบ Cleaning Box นี้">แก้ Mask</button>
+            </div>
+            <div id="cleanPreviewWrap" hidden>
+              <div class="cb-info">ตัวอย่าง: ก่อน (ซ้าย) / หลัง (ขวา)</div>
+              <canvas id="cleanPreviewCanvas" class="clean-preview-canvas"></canvas>
+            </div>
           </div>
           <div class="scard">
             <div class="mem-head"><strong>สถานะการประมวลผลแต่ละหน้า</strong><span class="bl-tag" id="cleanPageCount">0 หน้า</span></div>
@@ -457,6 +520,22 @@
         <button id="settingsCloseBtn" class="icon-btn" type="button" title="ปิด">×</button>
       </div>
       <p class="sm-note" id="settingsNote">คีย์ถูกเก็บไว้ในเครื่องที่ไฟล์ <code>data/settings.json</code> ไม่ได้ส่งไปที่อื่น · เซิร์ฟเวอร์: <code id="settingsBaseUrl"></code></p>
+
+      <section class="sm-section">
+        <h4>คีย์ API ชั่วคราว (เฉพาะเบราว์เซอร์นี้)</h4>
+        <small class="sm-hint">เก็บในหน่วยความจำของเบราว์เซอร์เท่านั้น ไม่บันทึกลงเครื่อง เซิร์ฟเวอร์ URL หรือคุกกี้ · หายเมื่อรีโหลดหรือปิดหน้า</small>
+        <div class="key-add">
+          <input id="tempKeyInput" type="password" maxlength="300" placeholder="วางคีย์ API (AIza...)" autocomplete="off">
+          <button id="tempKeyShowBtn" class="btn ghost sm-save" type="button">แสดง</button>
+          <button id="tempKeySaveBtn" class="btn grad sm-save" type="button">บันทึกชั่วคราว</button>
+          <button id="tempKeyClearBtn" class="btn ghost sm-save" type="button">ล้าง</button>
+        </div>
+        <div class="pane-row">
+          <button id="tempKeyTestBtn" class="btn ghost sm-save" type="button">ทดสอบการเชื่อมต่อ</button>
+          <button id="tempKeyRefreshModelsBtn" class="btn ghost sm-save" type="button">รีเฟรชโมเดล</button>
+        </div>
+        <small class="sm-hint" id="tempKeyStatus" aria-live="polite"></small>
+      </section>
 
       <section class="sm-section">
         <h4>คีย์ API <span id="keyCount" class="bl-tag">0 คีย์</span></h4>

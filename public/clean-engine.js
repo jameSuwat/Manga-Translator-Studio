@@ -241,20 +241,27 @@ function isRingPixel(mask, w, h, x, y) {
 // linear colour plane fits (for gradient backgrounds). Streaming version:
 // no per-pixel arrays are allocated. The sampled points match the original
 // stride rule (at most ~4000 samples).
-export function analyzeRing(R, G, B, mask, w, h) {
+export function analyzeRing(R, G, B, mask, w, h, limitMask = null) {
   const bb = maskBounds(mask, w, h);
-  if (!bb.count) return null;
-  const x0 = Math.max(0, bb.x0 - 2);
-  const x1 = Math.min(w - 1, bb.x1 + 2);
-  const y0 = Math.max(0, bb.y0 - 2);
-  const y1 = Math.min(h - 1, bb.y1 + 2);
+  if (!bb.count && !limitMask) return null;
+  const x0 = bb.count ? Math.max(0, bb.x0 - 2) : 0;
+  const x1 = bb.count ? Math.min(w - 1, bb.x1 + 2) : w - 1;
+  const y0 = bb.count ? Math.max(0, bb.y0 - 2) : 0;
+  const y1 = bb.count ? Math.min(h - 1, bb.y1 + 2) : h - 1;
+  // Phase 5.0.14 (F-04): ring samples can be limited to an allowed region
+  // (the Safe Interior mask). Pixels outside limitMask are never sampled.
+  // An empty ink mask falls back to all allowed pixels in the window.
+  const eligible = (x, y, i) => {
+    if (mask[i]) return false;
+    if (limitMask && !limitMask[i]) return false;
+    return bb.count ? isRingPixel(mask, w, h, x, y) : true;
+  };
 
   let total = 0;
   for (let y = y0; y <= y1; y++) {
     const row = y * w;
     for (let x = x0; x <= x1; x++) {
-      if (mask[row + x]) continue;
-      if (isRingPixel(mask, w, h, x, y)) total++;
+      if (eligible(x, y, row + x)) total++;
     }
   }
   if (!total) return null;
@@ -270,8 +277,7 @@ export function analyzeRing(R, G, B, mask, w, h) {
     const row = y * w;
     for (let x = x0; x <= x1; x++) {
       const i = row + x;
-      if (mask[i]) continue;
-      if (!isRingPixel(mask, w, h, x, y)) continue;
+      if (!eligible(x, y, i)) continue;
       if (seen++ % stride) continue;
       const r = R[i];
       const g = G[i];
@@ -320,8 +326,7 @@ export function analyzeRing(R, G, B, mask, w, h) {
       const row = y * w;
       for (let x = x0; x <= x1; x++) {
         const i = row + x;
-        if (mask[i]) continue;
-        if (!isRingPixel(mask, w, h, x, y)) continue;
+        if (!eligible(x, y, i)) continue;
         if (seen++ % stride) continue;
         const dx = x - mx;
         const dy = y - my;
@@ -437,10 +442,12 @@ export function directionalFill(R, G, B, mask, w, h) {
 //   edge            : directional interpolation, keeps lines and borders sharp
 // Strength (0-100) adds smoothing rounds for texture and is also used by the
 // callers to grow the mask around the erased text.
-export function fillInpaint(R, G, B, mask, w, h, mode = 'auto', strength = 50, baseRounds = 4, srcR = null, srcG = null, srcB = null) {
+export function fillInpaint(R, G, B, mask, w, h, mode = 'auto', strength = 50, baseRounds = 4, srcR = null, srcG = null, srcB = null, limitMask = null) {
   try {
     const m = ['auto', 'flat', 'gradient', 'texture', 'edge', 'adaptive', 'patch', 'lineart', 'smart'].includes(mode) ? mode : 'auto';
-    const st = analyzeRing(R, G, B, mask, w, h);
+    // Phase 5.0.14 (F-04): when limitMask is given, the background ring is
+    // sampled only inside it (Safe Interior) and never from borders/outside.
+    const st = analyzeRing(R, G, B, mask, w, h, limitMask);
     if (!st) return;
     let use = m;
     if (m === 'auto' || m === 'adaptive') {
@@ -450,7 +457,8 @@ export function fillInpaint(R, G, B, mask, w, h, mode = 'auto', strength = 50, b
       else use = 'texture';
     }
     const n = w * h;
-    const s = Math.min(100, Math.max(0, Number(strength) || 50));
+    const _strengthNum = Number(strength);
+    const s = Math.min(100, Math.max(0, Number.isFinite(_strengthNum) ? _strengthNum : 50));
     if (use === 'flat') {
       for (let i = 0; i < n; i++) {
         if (!mask[i]) continue;
@@ -517,7 +525,7 @@ export function fillInpaint(R, G, B, mask, w, h, mode = 'auto', strength = 50, b
       else if (pick === 'texture' || pick === 'complex') pick = (bg.hasTexture ? 'patch' : 'texture');
       else pick = 'edge';
       if (pick !== 'smart') {
-        fillInpaint(R, G, B, mask, w, h, pick, strength, baseRounds);
+        fillInpaint(R, G, B, mask, w, h, pick, strength, baseRounds, null, null, null, limitMask);
         return;
       }
     }
@@ -850,18 +858,20 @@ export function median(arr) {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 // Local ring median colour around the mask (returns [r,g,b]).
-export function ringMedianColor(R, G, B, mask, w, h) {
+export function ringMedianColor(R, G, B, mask, w, h, limitMask = null) {
   const bb = maskBounds(mask, w, h);
-  if (!bb.count) return [128, 128, 128];
-  const xs = Math.max(0, bb.x0 - 2), xe = Math.min(w - 1, bb.x1 + 2);
-  const ys = Math.max(0, bb.y0 - 2), ye = Math.min(h - 1, bb.y1 + 2);
+  if (!bb.count && !limitMask) return [128, 128, 128];
+  const xs = bb.count ? Math.max(0, bb.x0 - 2) : 0, xe = bb.count ? Math.min(w - 1, bb.x1 + 2) : w - 1;
+  const ys = bb.count ? Math.max(0, bb.y0 - 2) : 0, ye = bb.count ? Math.min(h - 1, bb.y1 + 2) : h - 1;
   const rs = [], gs = [], bs = [];
   for (let y = ys; y <= ye; y++) {
     for (let x = xs; x <= xe; x++) {
       const i = y * w + x;
       if (mask[i]) continue;
+      // Phase 5.0.14 (F-04): samples outside limitMask (e.g. border band) are skipped.
+      if (limitMask && !limitMask[i]) continue;
       // ring pixel: a non-masked pixel within 2 px of a masked pixel
-      let touch = false;
+      let touch = !bb.count;
       for (let dy = -2; dy <= 2 && !touch; dy += 2) {
         const yy = y + dy;
         if (yy < 0 || yy >= h) continue;
@@ -989,4 +999,274 @@ export function detectLinesFromSource2(mask, srcR, srcG, srcB, w, h, darkThresho
     }
   }
   return out;
+}
+
+/* =========================================================
+   Phase 5.0.11 — P0 Cleaning Safety (pure geometry / mask helpers)
+   All numeric thresholds below are conservative defaults. They are
+   PROPOSED and not verified against real page originals yet.
+   ========================================================= */
+
+export const CLEAN_SAFETY = {
+  minPolyPoints: 3,
+  maxPolyPoints: 512,
+  minPolyAreaPx: 4,
+  minPolyFillRatio: 0.08,
+  minSafeMarginPx: 2,
+  minSafeAreaPx: 4,
+  minConfidence: 0.5, // proposed
+  minMaskCoverage: 0.01, // proposed
+  maxMaskCoverage: 0.92, // proposed
+  maxBoxPageRatio: 0.95, // proposed: a manual box cannot cover almost the whole page
+};
+
+// Signed shoelace area (positive when the polygon winds the same way as the
+// screen-coordinate example in the tests).
+function signedPolyArea(poly) {
+  let a = 0;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    a += poly[j][0] * poly[i][1] - poly[i][0] * poly[j][1];
+  }
+  return a / 2;
+}
+
+// Absolute polygon area in px^2.
+export function polygonArea(poly) {
+  if (!Array.isArray(poly) || poly.length < 3) return 0;
+  return Math.abs(signedPolyArea(poly));
+}
+
+// Even-odd point in polygon test (same rule as the app's pointInPoly).
+export function pointInPolygon(px, py, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i];
+    const [xj, yj] = poly[j];
+    if (((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / (yj - yi) + xi)) inside = !inside;
+  }
+  return inside;
+}
+
+function orient(a, b, c) {
+  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+function onSegment(a, b, p) {
+  return p[0] >= Math.min(a[0], b[0]) - 1e-9 && p[0] <= Math.max(a[0], b[0]) + 1e-9
+    && p[1] >= Math.min(a[1], b[1]) - 1e-9 && p[1] <= Math.max(a[1], b[1]) + 1e-9;
+}
+function segmentsIntersect(a, b, c, d) {
+  const eps = 1e-9;
+  const o1 = orient(a, b, c);
+  const o2 = orient(a, b, d);
+  const o3 = orient(c, d, a);
+  const o4 = orient(c, d, b);
+  if (((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps))
+    && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) return true;
+  if (Math.abs(o1) <= eps && onSegment(a, b, c)) return true;
+  if (Math.abs(o2) <= eps && onSegment(a, b, d)) return true;
+  if (Math.abs(o3) <= eps && onSegment(c, d, a)) return true;
+  if (Math.abs(o4) <= eps && onSegment(c, d, b)) return true;
+  return false;
+}
+
+// True when two non-adjacent edges cross or touch each other.
+export function polygonSelfIntersects(poly) {
+  const n = poly.length;
+  if (n < 4) return false;
+  for (let i = 0; i < n; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % n];
+    for (let j = i + 1; j < n; j++) {
+      if (j === i + 1) continue;
+      if (i === 0 && j === n - 1) continue; // adjacent edges share a vertex
+      const c = poly[j];
+      const d = poly[(j + 1) % n];
+      if (segmentsIntersect(a, b, c, d)) return true;
+    }
+  }
+  return false;
+}
+
+// True when two polygons share any area, edge or vertex (even-odd rule).
+// Used by the overlap guard: an overlapping region fails safe instead of
+// letting one bubble's interior clean across another bubble's boundary.
+export function polygonsOverlap(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length < 3 || b.length < 3) return false;
+  const bbox = (p) => {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of p) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    return { x0, y0, x1, y1 };
+  };
+  const ba = bbox(a); const bb = bbox(b);
+  if (ba.x1 < bb.x0 || bb.x1 < ba.x0 || ba.y1 < bb.y0 || bb.y1 < ba.y0) return false;
+  for (let i = 0; i < a.length; i++) {
+    const a1 = a[i], a2 = a[(i + 1) % a.length];
+    for (let j = 0; j < b.length; j++) {
+      if (segmentsIntersect(a1, a2, b[j], b[(j + 1) % b.length])) return true;
+    }
+  }
+  for (const [x, y] of a) if (pointInPolygon(x, y, b)) return true;
+  for (const [x, y] of b) if (pointInPolygon(x, y, a)) return true;
+  return false;
+}
+
+// Validate a cleaning boundary polygon before any pixel is changed.
+// Returns { status: 'verified' | 'uncertain' | 'invalid', reasons, area, bbox, confidence }.
+export function validateCleaningPolygon(poly, pageW, pageH, opts = {}) {
+  const minArea = Number.isFinite(opts.minAreaPx) ? opts.minAreaPx : CLEAN_SAFETY.minPolyAreaPx;
+  const maxPoints = Number.isFinite(opts.maxPolyPoints) ? opts.maxPolyPoints : CLEAN_SAFETY.maxPolyPoints;
+  const minFill = Number.isFinite(opts.minFillRatio) ? opts.minFillRatio : CLEAN_SAFETY.minPolyFillRatio;
+  const minConf = Number.isFinite(opts.minConfidence) ? opts.minConfidence : CLEAN_SAFETY.minConfidence;
+  const reasons = [];
+  const result = { status: 'invalid', reasons, area: 0, bbox: null, confidence: null };
+  if (!Array.isArray(poly) || poly.length < CLEAN_SAFETY.minPolyPoints) {
+    reasons.push('too-few-points');
+    return result;
+  }
+  if (poly.length > maxPoints) {
+    reasons.push('too-many-points');
+    return result;
+  }
+  if (!Number.isFinite(pageW) || !Number.isFinite(pageH) || pageW < 1 || pageH < 1) {
+    reasons.push('invalid-page-size');
+    return result;
+  }
+  const pts = [];
+  for (const p of poly) {
+    if (!Array.isArray(p) || p.length < 2 || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) {
+      reasons.push('non-finite');
+      return result;
+    }
+    pts.push([p[0], p[1]]);
+  }
+  for (let i = 0; i < pts.length; i++) {
+    for (let j = i + 1; j < pts.length; j++) {
+      if (Math.abs(pts[i][0] - pts[j][0]) < 1e-6 && Math.abs(pts[i][1] - pts[j][1]) < 1e-6) {
+        reasons.push('duplicate-point');
+        return result;
+      }
+    }
+  }
+  for (const [x, y] of pts) {
+    if (x < 0 || x > pageW || y < 0 || y > pageH) {
+      reasons.push('out-of-bounds');
+      return result;
+    }
+  }
+  const area = polygonArea(pts);
+  result.area = area;
+  if (polygonSelfIntersects(pts)) {
+    reasons.push('self-intersect');
+    return result;
+  }
+  if (!(area > minArea)) {
+    reasons.push('zero-area');
+    return result;
+  }
+  const xs = pts.map((p) => p[0]);
+  const ys = pts.map((p) => p[1]);
+  const bbox = {
+    x: Math.min(...xs), y: Math.min(...ys),
+    w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys),
+  };
+  result.bbox = bbox;
+  if (bbox.w < 4 || bbox.h < 4) {
+    reasons.push('too-small');
+    return result;
+  }
+  if (area / (bbox.w * bbox.h) < minFill) {
+    reasons.push('abnormal-shape');
+    return result;
+  }
+  if (opts.confidence !== null && opts.confidence !== undefined) {
+    const conf = Number(opts.confidence);
+    if (!Number.isFinite(conf)) {
+      reasons.push('invalid-confidence');
+      result.status = 'uncertain';
+      return result;
+    }
+    result.confidence = conf;
+    if (conf < minConf) {
+      reasons.push('low-confidence');
+      result.status = 'uncertain';
+      return result;
+    }
+  }
+  result.status = 'verified';
+  return result;
+}
+
+// Move every edge of the polygon inward by `margin` px (Safe Interior).
+// Returns null when the result is degenerate, self-intersecting or does not
+// shrink the polygon. Callers must treat null as Uncertain and not clean.
+export function insetPolygon(poly, margin) {
+  if (!Array.isArray(poly) || poly.length < 3) return null;
+  const m = Number(margin);
+  if (!Number.isFinite(m) || m < 0) return null;
+  if (m === 0) return poly.map((p) => [p[0], p[1]]);
+  const n = poly.length;
+  const sign = signedPolyArea(poly) >= 0 ? 1 : -1;
+  const lines = [];
+  for (let i = 0; i < n; i++) {
+    const [x1, y1] = poly[i];
+    const [x2, y2] = poly[(i + 1) % n];
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-9) return null;
+    // Inward normal: left normal for the polygon winding, flipped for the other.
+    const nx = (-dy / len) * sign;
+    const ny = (dx / len) * sign;
+    lines.push({ x: x1 + nx * m, y: y1 + ny * m, dx, dy });
+  }
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const prev = lines[(i - 1 + n) % n];
+    const cur = lines[i];
+    const det = prev.dx * cur.dy - prev.dy * cur.dx;
+    if (Math.abs(det) < 1e-9) return null;
+    const t = ((cur.x - prev.x) * cur.dy - (cur.y - prev.y) * cur.dx) / det;
+    const px = prev.x + prev.dx * t;
+    const py = prev.y + prev.dy * t;
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+    out.push([px, py]);
+  }
+  const area = polygonArea(out);
+  if (!(area > CLEAN_SAFETY.minSafeAreaPx)) return null;
+  if (area >= polygonArea(poly)) return null; // an inset must shrink the polygon
+  if (polygonSelfIntersects(out)) return null;
+  return out;
+}
+
+// Remove every mask pixel that is outside the allowed polygon (Safe Interior).
+// Returns { mask, removed }.
+export function clipMaskToPolygon(mask, w, h, poly) {
+  if (!mask || !Array.isArray(poly) || poly.length < 3) return { mask, removed: 0 };
+  let removed = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!mask[i]) continue;
+      if (!pointInPolygon(x + 0.5, y + 0.5, poly)) {
+        mask[i] = 0;
+        removed++;
+      }
+    }
+  }
+  return { mask, removed };
+}
+
+// Check that the final mask size is plausible for the Safe Interior area.
+// Too small or too large a mask means the detection is not trustworthy.
+export function checkMaskCoverage(mask, w, h, safeAreaPx, opts = {}) {
+  const minCov = Number.isFinite(opts.minCoverage) ? opts.minCoverage : CLEAN_SAFETY.minMaskCoverage;
+  const maxCov = Number.isFinite(opts.maxCoverage) ? opts.maxCoverage : CLEAN_SAFETY.maxMaskCoverage;
+  const bb = maskBounds(mask, w, h);
+  if (!bb.count) return { ok: false, reason: 'mask-empty', coverage: 0, masked: 0 };
+  const area = Number(safeAreaPx);
+  if (!Number.isFinite(area) || area < 1) return { ok: false, reason: 'invalid-safe-area', coverage: 0, masked: bb.count };
+  const coverage = bb.count / area;
+  if (coverage < minCov) return { ok: false, reason: 'mask-too-small', coverage, masked: bb.count };
+  if (coverage > maxCov) return { ok: false, reason: 'mask-too-large', coverage, masked: bb.count };
+  return { ok: true, reason: null, coverage, masked: bb.count };
 }

@@ -1,4 +1,12 @@
-import { peelFill, fillInpaint, dilateMask, euclidColor, adaptiveTolerance, ringMedianColor } from './clean-engine.js';
+import { peelFill, fillInpaint, dilateMask, euclidColor, adaptiveTolerance, ringMedianColor, analyzeRing,
+  CLEAN_SAFETY, validateCleaningPolygon, insetPolygon, clipMaskToPolygon, checkMaskCoverage, polygonArea, polygonsOverlap,
+  polygonSelfIntersects } from './clean-engine.js';
+import { CLEAN_STATUS, migratePageModel, cleaningSpecFor, createCleaningBox,
+  updateCleaningBox, deleteCleaningBox, setCleaningBoxStatus,
+  snapshotTextState, restoreTextState, snapshotCleaningState, restoreCleaningState,
+  historyPush, historyUndo, historyRedo, historyCanUndo, historyCanRedo,
+  sanitizeGeometry, sanitizePolygon, syncTextBoxesFromRegions,
+  sanitizeLineHeight, sanitizeWrapping, sanitizeFontSize, LINE_HEIGHT, AUTO_FIT_LIMITS, TEXT_WRAPPING } from './page-model.js';
 
 const FONT_STACK = '"Noto Sans Thai", "Leelawadee UI", "Sarabun", "Segoe UI", Tahoma, sans-serif';
 const FONT_STACKS = {
@@ -37,6 +45,7 @@ const state = {
   lang: 'th',
   config: null,
   settings: null,
+  tempApiKey: '',
   selectedModel: '',
   modelLoadError: false,
   models: null,
@@ -49,6 +58,12 @@ const state = {
   pickColor: false,
   cleanMode: false,
   pickTextMode: false,
+  // Phase 5.0.19: independent editor modes. 'clean' = cleaning boxes only,
+  // 'text' = text boxes only. Switching mode never deletes data.
+  editorMode: 'text',
+  selectedCleanId: null,
+  polyEdit: false,
+  selectedVertex: null,
   // Browser cleaning engine settings (no API cost).
   clean: { mode: 'auto', strength: 50 },
   exportSel: null,
@@ -105,6 +120,13 @@ const els = {
   modelReloadBtn: $('#modelReloadBtn'),
   envModelLabel: $('#envModelLabel'),
   settingsBaseUrl: $('#settingsBaseUrl'),
+  tempKeyInput: $('#tempKeyInput'),
+  tempKeyShowBtn: $('#tempKeyShowBtn'),
+  tempKeySaveBtn: $('#tempKeySaveBtn'),
+  tempKeyClearBtn: $('#tempKeyClearBtn'),
+  tempKeyTestBtn: $('#tempKeyTestBtn'),
+  tempKeyRefreshModelsBtn: $('#tempKeyRefreshModelsBtn'),
+  tempKeyStatus: $('#tempKeyStatus'),
   setupBanner: $('#setupBanner'),
   bannerModel: $('#bannerModel'),
   langSelect: $('#langSelect'),
@@ -202,6 +224,35 @@ const els = {
   jobCancelBtn: $('#jobCancelBtn'),
   undoBtn: $('#undoBtn'),
   redoBtn: $('#redoBtn'),
+  modeCleanBtn: $('#modeCleanBtn'),
+  modeTextBtn: $('#modeTextBtn'),
+  cleanBoxPanel: $('#cleanBoxPanel'),
+  cleanBoxStatus: $('#cleanBoxStatus'),
+  cleanBoxInfo: $('#cleanBoxInfo'),
+  applySelectedCleanBtn: $('#applySelectedCleanBtn'),
+  revertSelectedCleanBtn: $('#revertSelectedCleanBtn'),
+  editCleanPolyBtn: $('#editCleanPolyBtn'),
+  resetCleanPolyBtn: $('#resetCleanPolyBtn'),
+  editCleanMaskBtn: $('#editCleanMaskBtn'),
+  previewSelectedCleanBtn: $('#previewSelectedCleanBtn'),
+  deleteSelectedCleanBtn: $('#deleteSelectedCleanBtn'),
+  cleanPreviewWrap: $('#cleanPreviewWrap'),
+  cleanPreviewCanvas: $('#cleanPreviewCanvas'),
+  bubbleFontSize: $('#bubbleFontSize'),
+  bubbleFontSizeVal: $('#bubbleFontSizeVal'),
+  bubbleAlign: $('#bubbleAlign'),
+  bubbleWrap: $('#bubbleWrap'),
+  bubbleLineHeight: $('#bubbleLineHeight'),
+  bubbleLineHeightVal: $('#bubbleLineHeightVal'),
+  bubbleLineHeightReset: $('#bubbleLineHeightReset'),
+  bubbleAutoFit: $('#bubbleAutoFit'),
+  textOverflowWarn: $('#textOverflowWarn'),
+  addCleanVertexBtn: $('#addCleanVertexBtn'),
+  removeCleanVertexBtn: $('#removeCleanVertexBtn'),
+  textUndoBtn: $('#textUndoBtn'),
+  textRedoBtn: $('#textRedoBtn'),
+  cleanUndoBtn: $('#cleanUndoBtn'),
+  cleanRedoBtn: $('#cleanRedoBtn'),
   bannerHelp: $('#bannerHelp'),
   cleanModeSel: $('#cleanModeSel'),
   cleanStrength: $('#cleanStrength'),
@@ -327,11 +378,29 @@ function tokenize(text, lang) {
   }
 }
 
+// Phase 5.0.18 — Thai text integrity: break lines on grapheme clusters so a
+// base letter is never separated from its vowel/tone mark. Safe fallback when
+// Intl.Segmenter (grapheme) is unavailable is Array.from (code points).
+const graphemeCache = new Map();
+function splitGraphemes(text) {
+  try {
+    if (typeof Intl !== 'undefined' && Intl.Segmenter) {
+      let seg = graphemeCache.get('grapheme');
+      if (!seg) {
+        seg = new Intl.Segmenter('th', { granularity: 'grapheme' });
+        graphemeCache.set('grapheme', seg);
+      }
+      return [...seg.segment(String(text))].map((s) => s.segment);
+    }
+  } catch {}
+  return Array.from(String(text));
+}
+
 function breakLongLine(ctx, line, maxW) {
   if (ctx.measureText(line).width <= maxW) return [line];
   const out = [];
   let cur = '';
-  for (const ch of Array.from(line)) {
+  for (const ch of splitGraphemes(line)) {
     const test = cur + ch;
     if (cur && ctx.measureText(test).width > maxW) {
       out.push(cur);
@@ -537,20 +606,44 @@ function regionParts(r) {
   return [{ text, size: 1, style, runs: [{ text, size: 1, style }] }];
 }
 
-// Greedy word wrap over styled runs. Returns lines of the shape
-// { items: [{ text, fs, style, width }], width, h, fs }.
-function wrapRunsAsLines(ctx, runs, base, maxW, lang) {
+function lineHeightFor(r) {
+  return sanitizeLineHeight(r && r.lineHeight, LINE_HEIGHT.DEFAULT);
+}
+
+function wrapModeFor(r) {
+  return sanitizeWrapping(r && r.wrapping);
+}
+
+// Measure one atom and keep the real ink bounds when the browser reports them
+// (actualBoundingBox*); otherwise fall back to the advance width.
+function inkMetrics(ctx, text) {
+  const m = ctx.measureText(text);
+  const w = Number.isFinite(m.width) ? m.width : 0;
+  const hasInk = Number.isFinite(m.actualBoundingBoxLeft) && Number.isFinite(m.actualBoundingBoxRight);
+  const inkW = hasInk ? Math.max(w, m.actualBoundingBoxLeft + m.actualBoundingBoxRight) : w;
+  const asc = Number.isFinite(m.actualBoundingBoxAscent) ? m.actualBoundingBoxAscent : null;
+  const desc = Number.isFinite(m.actualBoundingBoxDescent) ? m.actualBoundingBoxDescent : null;
+  return { w, inkW, asc, desc };
+}
+
+// Greedy wrap over styled runs. opts: { lh, wrap } where wrap is
+// 'word' (default) | 'grapheme' | 'nowrap'. Returns lines of the shape
+// { items: [{ text, fs, style, width }], width, h, fs, inkW, asc, desc }.
+function wrapRunsAsLines(ctx, runs, base, maxW, lang, opts = {}) {
+  const lh = Number.isFinite(+opts.lh) ? clamp(+opts.lh, LINE_HEIGHT.MIN, LINE_HEIGHT.MAX) : LINE_H;
+  const mode = sanitizeWrapping(opts.wrap);
   const lines = [];
-  let cur = { items: [], width: 0, fs: 0 };
+  let cur = { items: [], width: 0, fs: 0, inkW: 0, asc: 0, desc: 0 };
   const endLine = () => {
     if (cur.items.length) {
-      cur.h = Math.max(1, cur.fs) * LINE_H;
+      cur.h = Math.max(1, cur.fs) * lh;
       lines.push(cur);
     }
-    cur = { items: [], width: 0, fs: 0 };
+    cur = { items: [], width: 0, fs: 0, inkW: 0, asc: 0, desc: 0 };
   };
-  const addAtom = (text, fs, st, w) => {
+  const addAtom = (text, fs, st, m) => {
     if (!text) return;
+    const w = m.w;
     const last = cur.items[cur.items.length - 1];
     if (last && last.style === st && last.fs === fs) {
       last.text += text;
@@ -559,6 +652,9 @@ function wrapRunsAsLines(ctx, runs, base, maxW, lang) {
       cur.items.push({ text, fs, style: st, width: w });
     }
     cur.width += w;
+    cur.inkW += m.inkW;
+    if (m.asc !== null) cur.asc = Math.max(cur.asc, m.asc);
+    if (m.desc !== null) cur.desc = Math.max(cur.desc, m.desc);
     if (fs > cur.fs) cur.fs = fs;
   };
   for (const run of runs) {
@@ -567,33 +663,37 @@ function wrapRunsAsLines(ctx, runs, base, maxW, lang) {
     ctx.font = fontString(fs, st);
     String(run.text || '').split('\n').forEach((para, pi) => {
       if (pi > 0) endLine();
-      for (const tokRaw of tokenize(para, lang)) {
-        if (!cur.items.length && !tokRaw.trim()) continue;
-        let tok = cur.items.length ? tokRaw : tokRaw.trimStart();
+      // manual line break: an empty paragraph still keeps its own line
+      if (!para) { cur.fs = Math.max(cur.fs, 1); return; }
+      const tokens = mode === 'grapheme' ? splitGraphemes(para) : tokenize(para, lang);
+      for (const tokRaw of tokens) {
+        if (!cur.items.length && !tokRaw.trim() && mode === 'word') continue;
+        let tok = cur.items.length ? tokRaw : (mode === 'word' ? tokRaw.trimStart() : tokRaw);
         if (!tok) continue;
-        let w = ctx.measureText(tok).width;
-        if (cur.items.length && cur.width + w > maxW) {
+        let m = inkMetrics(ctx, tok);
+        if (mode !== 'nowrap' && cur.items.length && cur.width + m.w > maxW) {
           endLine();
-          tok = tokRaw.trimStart();
+          tok = mode === 'word' ? tokRaw.trimStart() : tokRaw;
           if (!tok) continue;
-          w = ctx.measureText(tok).width;
+          m = inkMetrics(ctx, tok);
         }
-        if (w > maxW) {
-          // One long token wider than the line: split it letter by letter.
+        if (mode === 'word' && m.w > maxW) {
+          // One long token wider than the line: split it by grapheme clusters
+          // (never mid Thai vowel/tone mark).
           let chunk = '';
-          for (const ch of Array.from(tok)) {
+          for (const ch of splitGraphemes(tok)) {
             const test = chunk + ch;
             if (chunk && ctx.measureText(test).width > maxW) {
-              addAtom(chunk, fs, st, ctx.measureText(chunk).width);
+              addAtom(chunk, fs, st, inkMetrics(ctx, chunk));
               endLine();
               chunk = ch;
             } else {
               chunk = test;
             }
           }
-          if (chunk) addAtom(chunk, fs, st, ctx.measureText(chunk).width);
+          if (chunk) addAtom(chunk, fs, st, inkMetrics(ctx, chunk));
         } else {
-          addAtom(tok, fs, st, w);
+          addAtom(tok, fs, st, m);
         }
       }
     });
@@ -601,45 +701,48 @@ function wrapRunsAsLines(ctx, runs, base, maxW, lang) {
   endLine();
   if (!lines.length) {
     const fs = Math.max(1, base * ((runs[0] && runs[0].size) || 1));
-    lines.push({ items: [], width: 0, h: fs * LINE_H, fs });
+    lines.push({ items: [], width: 0, h: fs * lh, fs, inkW: 0, asc: 0, desc: 0 });
   }
   return lines;
 }
 
 // Measure every block at base font size `base`: wrapped lines, per-block font
 // size and the total height of the text block.
-function measureParts(ctx, parts, base, maxW, lang) {
+function measureParts(ctx, parts, base, maxW, lang, opts = {}) {
+  const lh = Number.isFinite(+opts.lh) ? clamp(+opts.lh, LINE_HEIGHT.MIN, LINE_HEIGHT.MAX) : LINE_H;
   let totalH = 0;
   let widest = 0;
   const out = [];
   parts.forEach((p, i) => {
     const runs = Array.isArray(p.runs) && p.runs.length ? p.runs : [{ text: p.text, size: p.size, style: p.style }];
-    const lines = wrapRunsAsLines(ctx, runs, base, maxW, lang);
+    const lines = wrapRunsAsLines(ctx, runs, base, maxW, lang, opts);
     const firstFs = (lines[0] && lines[0].items[0] && lines[0].items[0].fs) || Math.max(1, base * (runs[0].size || p.size || 1));
     const top = i === 0 ? firstFs * TOP_MARK : 0;
     const blockH = lines.reduce((s, l) => s + l.h, 0);
     const blockW = Math.max(0, ...lines.map((l) => l.width));
+    const blockInkW = Math.max(0, ...lines.map((l) => l.inkW || l.width));
     widest = Math.max(widest, blockW);
     totalH += top + blockH;
     out.push({
       ...p,
       runs: runs.map((run) => ({ ...run, fontSize: Math.max(1, base * (run.size || 1)) })),
       lines,
-      lineH: Math.max(1, base * (p.size || 1)) * LINE_H,
+      lineH: Math.max(1, base * (p.size || 1)) * lh,
       fontSize: firstFs,
       top,
       widest: blockW,
+      blockInkW,
       blockH,
     });
   });
-  return { parts: out, totalH, widest, base };
+  return { parts: out, totalH, widest, base, lh };
 }
 
 function fitText(ctx, parts, maxW, maxH, lang, region, opts = {}) {
   const content = parts.map((p) => p.text).join('').trim();
   const minSize = opts.minSize || 4;
   if (!content) {
-    return measureParts(ctx, parts, Math.max(8, Math.min(maxH, 40)), maxW, lang);
+    return measureParts(ctx, parts, Math.max(8, Math.min(maxH, 40)), maxW, lang, opts);
   }
   // Allow the search to go a little below minSize so a long translation can
   // always fit instead of overflowing the bubble.
@@ -648,7 +751,7 @@ function fitText(ctx, parts, maxW, maxH, lang, region, opts = {}) {
   let best = null;
   for (let i = 0; i < 16; i++) {
     const mid = (lo + hi) / 2;
-    const m = measureParts(ctx, parts, mid, maxW, lang);
+    const m = measureParts(ctx, parts, mid, maxW, lang, opts);
     // Tilted text (slanted SFX / captions) must fit with its rotated bounding box.
     const ang = Math.abs(degRad(regionTextAngle(region)));
     const bbW = m.widest * Math.cos(ang) + m.totalH * Math.sin(ang);
@@ -662,7 +765,7 @@ function fitText(ctx, parts, maxW, maxH, lang, region, opts = {}) {
       hi = mid;
     }
   }
-  return best || measureParts(ctx, parts, lo, maxW, lang);
+  return best || measureParts(ctx, parts, lo, maxW, lang, opts);
 }
 
 /* =========================================================
@@ -889,35 +992,82 @@ function traceShapePath(ctx, r, grow = 1.02) {
 const FIT_FILL = 1;
 
 // Final text layout for one region: size and lines fitted inside the bubble.
-// The style font-size slider can enlarge text, but never past the bubble edge.
+// Auto Fit OFF (default): the user Font Size controls the scale and the text
+// can overflow (reported by lay.overflow). Auto Fit ON: the layout picks the
+// largest size that fits the box within [AUTO_FIT_LIMITS.MIN_PX, MAX_PX]; if
+// even the minimum size does not fit, it stays at the minimum and reports
+// overflow. Preview and export both call this same function.
 function layoutText(ctx, text, r, lang) {
   const soft = textAreaFor(r, 0.02);
   const hard = textAreaFor(r, 0.01);
   const parts = regionParts(r);
+  const lh = lineHeightFor(r);
+  const wrap = wrapModeFor(r);
+  const opts = { lh, wrap };
+  const autoFit = Boolean(r && r.autoFit);
   let fitW = Math.max(6, soft.w * FIT_FILL);
   let fitH = Math.max(6, soft.h * FIT_FILL);
-  const base = fitText(ctx, parts, fitW, fitH, lang, r, { minSize: 4 });
+  const base = fitText(ctx, parts, fitW, fitH, lang, r, { minSize: 4, ...opts });
   const size = clamp(Number(r.size) || 1, 1, 2);
-  // Per-bubble text size (style pane slider); falls back to the global size.
-  const localScale = Number(r.fontSize) ? clamp(Number(r.fontSize), 8, 36) / 14 : fontScale();
-  const scaled = base.base * size * localScale;
+  const shownFont = Number(r.fontSize) ? clamp(Number(r.fontSize), 8, 36) : (Number(state.style.fontSize) || 14);
   let m = base;
   let area = soft;
-  if (scaled > base.base * 1.001) {
-    const capW = Math.max(6, hard.w);
-    const capH = Math.max(6, hard.h);
-    const cap = fitText(ctx, parts, capW, capH, lang, r, { minSize: 4 });
-    const target = Math.min(scaled, cap.base);
-    if (target > base.base * 1.001) {
-      m = measureParts(ctx, parts, target, capW, lang);
-      area = hard;
-      fitW = capW;
-      fitH = capH;
+  let targetPx;
+  let autoFitClamped = false;
+  let fontCapped = false;
+  if (autoFit) {
+    targetPx = base.base * size;
+    if (targetPx < AUTO_FIT_LIMITS.MIN_PX) {
+      targetPx = AUTO_FIT_LIMITS.MIN_PX;
+      autoFitClamped = true;
+    } else if (targetPx > AUTO_FIT_LIMITS.MAX_PX) {
+      targetPx = AUTO_FIT_LIMITS.MAX_PX;
     }
-  } else if (scaled < base.base * 0.999) {
-    m = measureParts(ctx, parts, Math.max(3, scaled), fitW, lang);
+    m = measureParts(ctx, parts, targetPx, fitW, lang, opts);
+  } else {
+    const localScale = shownFont / 14;
+    const scaled = base.base * size * localScale;
+    targetPx = scaled;
+    // Auto Fit OFF: the user's font size is kept. If it is larger than the box
+    // allows, the text is still capped at the hard area (same as before) and
+    // the overflow warning tells the user instead of silently shrinking.
+    if (scaled > base.base * 1.001) fontCapped = true;
+    if (scaled > base.base * 1.001) {
+      const capW = Math.max(6, hard.w);
+      const capH = Math.max(6, hard.h);
+      const cap = fitText(ctx, parts, capW, capH, lang, r, { minSize: 4, ...opts });
+      if (scaled > cap.base * 1.001) {
+        // Larger than the bubble allows: the layout still caps at the hard
+        // area (same as before) and reports the overflow to the user.
+        targetPx = cap.base;
+      }
+      if (targetPx > base.base * 1.001) {
+        fitW = capW;
+        fitH = capH;
+        area = hard;
+        m = measureParts(ctx, parts, targetPx, fitW, lang, opts);
+      } else {
+        m = measureParts(ctx, parts, Math.max(3, scaled), Math.max(6, soft.w * FIT_FILL), lang, opts);
+        targetPx = scaled;
+      }
+    } else if (scaled < base.base * 0.999) {
+      m = measureParts(ctx, parts, Math.max(3, scaled), fitW, lang, opts);
+    }
   }
   const lines = m.parts.flatMap((p) => p.lines);
+  const widest = m.widest || 0;
+  const inkWidest = Math.max(0, ...m.parts.map((p) => p.blockInkW || 0));
+  const overX = widest > fitW + 1;
+  const overInk = inkWidest > fitW + 1;
+  const overY = m.totalH > fitH + 1;
+  const overflow = {
+    x: overX || overInk,
+    y: overY,
+    ink: overInk,
+    any: overX || overInk || overY || autoFitClamped || fontCapped,
+    autoFitClamped,
+    fontCapped,
+  };
   return {
     fontSize: m.parts[0] ? m.parts[0].fontSize : m.base,
     base: m.base,
@@ -928,6 +1078,12 @@ function layoutText(ctx, text, r, lang) {
     totalH: m.totalH,
     topPad: m.parts[0] ? m.parts[0].top : 0,
     parts: m.parts,
+    lh,
+    wrap,
+    autoFit,
+    userFontSize: shownFont,
+    effectiveFontSize: Math.round(m.base * 100) / 100,
+    overflow,
   };
 }
 
@@ -948,6 +1104,79 @@ function boxCenter(b) {
   return [b.x + b.w / 2, b.y + b.h / 2];
 }
 
+/* =========================================================
+   Phase 5.0.11 — P0 Cleaning Safety gate
+
+   The only bubble boundary data in the app is the AI outline
+   (r.shape / r.shapeFrac) or the shape the user picked. There is no
+   separate verified bubble-metadata source, and the AI response carries
+   no per-bubble confidence value; r.cleanConfidence can be set later.
+   The outline is validated first and inset by a safe margin. Invalid or
+   uncertain boundaries are never cleaned automatically.
+   ========================================================= */
+
+// Conservative distance from the bubble outline (px). Proposed, not yet
+// verified against real page originals.
+function cleanSafeMarginFor(box, poly) {
+  const minSide = Math.min(Number(box?.w) || 0, Number(box?.h) || 0);
+  if (!(minSide > 0)) return CLEAN_SAFETY.minSafeMarginPx;
+  return Math.max(CLEAN_SAFETY.minSafeMarginPx, Math.min(12, Math.round(minSide * 0.05)));
+}
+
+function evaluateCleanSafety(r, pageW, pageH) {
+  const basePoly = bubblePoly(r);
+  // Phase 5.0.14 (F-05): confidence has no producer in the app/AI response.
+  // It is reported as 'unavailable' and never invented; when a caller sets
+  // r.cleanConfidence explicitly, the normal threshold check applies.
+  const res = { status: 'invalid', reasons: [], basePoly, safePoly: null, margin: 0, safeArea: 0, area: 0, confidence: 'unavailable' };
+  if (!basePoly) {
+    res.reasons.push('no-bubble-boundary');
+    return res;
+  }
+  const hasConfidence = Boolean(r) && r.cleanConfidence !== undefined && r.cleanConfidence !== null;
+  const v = validateCleaningPolygon(basePoly, pageW, pageH, {
+    confidence: hasConfidence ? r.cleanConfidence : undefined,
+  });
+  if (hasConfidence) res.confidence = v.confidence !== null ? v.confidence : r.cleanConfidence;
+  res.area = v.area || 0;
+  if (v.status !== 'verified') {
+    res.status = v.status;
+    res.reasons = v.reasons.slice();
+    return res;
+  }
+  const margin = cleanSafeMarginFor(r.box, basePoly);
+  const safePoly = insetPolygon(basePoly, margin);
+  if (!safePoly) {
+    res.status = 'uncertain';
+    res.reasons = ['safe-interior-unavailable'];
+    return res;
+  }
+  res.status = 'verified';
+  res.safePoly = safePoly;
+  res.margin = margin;
+  res.safeArea = polygonArea(safePoly);
+  return res;
+}
+
+function recordCleanSafety(r, res) {
+  if (!r || !res) return;
+  const reasons = Array.isArray(res.reasons) ? res.reasons.slice() : [];
+  r._cleanSafety = { status: res.status, reasons, margin: res.margin || 0, confidence: res.confidence !== undefined ? res.confidence : 'unavailable' };
+  const key = res.status + ':' + reasons.join(',');
+  if (r._cleanSafetyKey !== key) {
+    r._cleanSafetyKey = key;
+    if (res.status !== 'verified') {
+      try { console.warn('Cleaning Safety: ไม่คลีนอัตโนมัติ', r.id, res.status, reasons.join(',') || 'unsafe'); } catch {}
+    }
+  }
+  if (res.status !== 'verified' && !r._safetyNotified) {
+    r._safetyNotified = true;
+    try {
+      toast('ไม่คลีนอัตโนมัติ: ขอบเขตบับเบิลไม่ผ่านการตรวจสอบ (' + (reasons[0] || 'unsafe') + ') — ใช้กรอบคลีนหรือ Mask Editor แก้เอง', true);
+    } catch {}
+  }
+}
+
 function inpaintRegion(ctx, r, srcCanvas = null) {
   try {
     const W = ctx.canvas.width;
@@ -955,7 +1184,8 @@ function inpaintRegion(ctx, r, srcCanvas = null) {
     // Glowing letters, SFX and floating captions sit on artwork with a wide
     // halo, so erase a wider area and pull a bigger margin of art around it.
     const glowLike = Boolean(r.glow) || r.kind === 'sfx' || r.kind === 'sign';
-    const strength = clamp(Number(state.clean.strength) || 50, 0, 100);
+    const _strengthNum = Number(state.clean.strength);
+    const strength = clamp(Number.isFinite(_strengthNum) ? _strengthNum : 50, 0, 100);
     const extraDil = Math.round(((strength - 50) / 50) * 2);
     const dil = Math.max(1, (glowLike ? Math.max(5, Math.min(10, Math.round(Math.min(r.box.w, r.box.h) * 0.05))) : 2) + extraDil);
     // The colour-mask search reaches 6 px outside the box and the mask then
@@ -964,21 +1194,21 @@ function inpaintRegion(ctx, r, srcCanvas = null) {
     const pad = Math.max(glowLike ? 10 : 4, Math.round(Math.min(r.box.w, r.box.h) * (glowLike ? 0.3 : 0.06)), 8 + dil);
     const [rcx, rcy] = boxCenter(r.box);
     const rot = Number(r.rot) || 0;
-    const grow = Math.max(glowLike ? 2 : 1, Math.min(r.box.w, r.box.h) * (glowLike ? 0.09 : 0.01));
+    // Phase 5.0.11 (P0.1/P0.2/P0.7): validate the boundary and build the Safe
+    // Interior before any pixel is read or written. No verified boundary means
+    // no automatic cleaning: the original artwork stays untouched.
+    const safety = evaluateCleanSafety(r, W, H);
+    recordCleanSafety(r, safety);
+    if (safety.status !== 'verified' || !safety.safePoly) return;
+    const basePoly = safety.safePoly; // already inset from the bubble outline
     let cx = 0;
     let cy = 0;
-    const basePoly = bubblePoly(r);
-    if (!basePoly) return;
     for (const [x, y] of basePoly) { cx += x; cy += y; }
     cx /= basePoly.length;
     cy /= basePoly.length;
-    // Rotate the erase polygon with the bubble (around the box centre).
-    const polyPage = basePoly.map(([x, y]) => {
-      const dx = x - cx;
-      const dy = y - cy;
-      const len = Math.hypot(dx, dy) || 1;
-      return rotPoint(x + (dx / len) * grow, y + (dy / len) * grow, rcx, rcy, rot);
-    });
+    // Rotate the safe polygon with the bubble (around the box centre). The
+    // old outward grow is removed: the mask must never leave the Safe Interior.
+    const polyPage = basePoly.map(([x, y]) => rotPoint(x, y, rcx, rcy, rot));
     const pxs = polyPage.map((p) => p[0]);
     const pys = polyPage.map((p) => p[1]);
     const x0 = clamp(Math.floor(Math.min(r.box.x, ...pxs) - pad), 0, W - 1);
@@ -994,6 +1224,10 @@ function inpaintRegion(ctx, r, srcCanvas = null) {
     const srcCtx = srcCanvas && srcCanvas !== ctx.canvas ? srcCanvas.getContext('2d', { willReadFrequently: true }) : ctx;
     const img = srcCtx.getImageData(x0, y0, w, h);
     const d = img.data;
+    // Read the current destination before writing, so cleaning one area does
+    // not overwrite pixels cleaned earlier in neighbouring areas.
+    const destImg = ctx.getImageData(x0, y0, w, h);
+    const dest = destImg.data;
     const poly = polyPage.map(([x, y]) => [x - x0, y - y0]);
 
     let mask = new Uint8Array(w * h);
@@ -1030,27 +1264,50 @@ function inpaintRegion(ctx, r, srcCanvas = null) {
         if (pointInPoly(x + 0.5, y + 0.5, poly)) _polyMask[y * w + x] = 1;
       }
     }
+    // Phase 5.0.14 (F-04): ring / background samples come only from pixels
+    // inside the Safe Interior (`_polyMask`), never from the border band or
+    // outside the bubble. A preliminary ink mask keeps letter pixels out of
+    // the first statistics pass; if no safe background sample exists, the
+    // region fails safe and is not cleaned.
+    const buildInkSpecs = (ringStd, ringMedian) => {
+      const specs = [];
+      const baseTol = adaptiveTolerance(ringStd, 40, 0.6);
+      for (const c of inkColors) specs.push({ color: c, tol: baseTol });
+      const shadowTol = adaptiveTolerance(ringStd, 45, 0.7);
+      const glowTol = adaptiveTolerance(ringStd, 45, 0.7);
+      for (const c of inkColors) {
+        // shadow colour = ink*0.45 + bg*0.55
+        const sh = [Math.round(c[0] * 0.45 + ringMedian[0] * 0.55), Math.round(c[1] * 0.45 + ringMedian[1] * 0.55), Math.round(c[2] * 0.45 + ringMedian[2] * 0.55)];
+        specs.push({ color: sh, tol: shadowTol });
+        // glow colour = ink + 0.35*(255-ink)
+        const gl = [Math.round(c[0] + 0.35 * (255 - c[0])), Math.round(c[1] + 0.35 * (255 - c[1])), Math.round(c[2] + 0.35 * (255 - c[2]))];
+        specs.push({ color: gl, tol: glowTol });
+      }
+      return specs;
+    };
+    const _preSpecs = buildInkSpecs(40, [128, 128, 128]);
+    const _preMask = new Uint8Array(_n);
+    for (let i = 0; i < _n; i++) {
+      if (!_polyMask[i]) continue;
+      const j = i * 4;
+      if (_preSpecs.some((spec) => euclidColor([d[j], d[j + 1], d[j + 2]], spec.color) <= spec.tol)) _preMask[i] = 1;
+    }
     let _ringStd = 40;
     let _ringInfo = null;
-    try { _ringInfo = analyzeRing(_srcR, _srcG, _srcB, _polyMask, w, h); } catch {}
-    if (_ringInfo) _ringStd = _ringInfo.std || _ringStd;
-    const _ringMedian = ringMedianColor(_srcR, _srcG, _srcB, _polyMask, w, h);
+    // Phase 5.0.14: analyzeRing was used here before but missing from the import
+    // list, so the old try/catch silently kept the default std. It is imported
+    // now and the statistics really come from the Safe Interior only.
+    try { _ringInfo = analyzeRing(_srcR, _srcG, _srcB, _preMask, w, h, _polyMask); } catch { _ringInfo = null; }
+    if (!_ringInfo) {
+      recordCleanSafety(r, { ...safety, status: 'uncertain', reasons: ['ring-sample-unavailable'] });
+      return;
+    }
+    _ringStd = _ringInfo.std || _ringStd;
+    const _ringMedian = ringMedianColor(_srcR, _srcG, _srcB, _preMask, w, h, _polyMask);
     const _ringMedLum = (_ringMedian[0] + _ringMedian[1] + _ringMedian[2]) / 3;
     // Ink specs: each ink colour with its own tolerance. Shadow and glow
     // colours are added so their pixels are also masked.
-    const _inkSpecs = [];
-    const _baseTol = adaptiveTolerance(_ringStd, 40, 0.6);
-    for (const c of inkColors) _inkSpecs.push({ color: c, tol: _baseTol });
-    const _shadowTol = adaptiveTolerance(_ringStd, 45, 0.7);
-    const _glowTol = adaptiveTolerance(_ringStd, 45, 0.7);
-    for (const c of inkColors) {
-      // shadow colour = ink*0.45 + bg*0.55
-      const sh = [Math.round(c[0] * 0.45 + _ringMedian[0] * 0.55), Math.round(c[1] * 0.45 + _ringMedian[1] * 0.55), Math.round(c[2] * 0.45 + _ringMedian[2] * 0.55)];
-      _inkSpecs.push({ color: sh, tol: _shadowTol });
-      // glow colour = ink + 0.35*(255-ink)
-      const gl = [Math.round(c[0] + 0.35 * (255 - c[0])), Math.round(c[1] + 0.35 * (255 - c[1])), Math.round(c[2] + 0.35 * (255 - c[2]))];
-      _inkSpecs.push({ color: gl, tol: _glowTol });
-    }
+    const _inkSpecs = buildInkSpecs(_ringStd, _ringMedian);
     const nearAny = (j) => _inkSpecs.some((spec) => euclidColor([d[j], d[j + 1], d[j + 2]], spec.color) <= spec.tol);
     const corners = [
       [r.box.x, r.box.y], [r.box.x + r.box.w, r.box.y],
@@ -1105,31 +1362,68 @@ function inpaintRegion(ctx, r, srcCanvas = null) {
       }
     }
     for (let i = 0; i < _n; i++) { if (_edgeBand[i]) { mask[i] = 1; masked++; } }
-    // If colour detection found almost nothing (e.g. low-contrast text), fall
-    // back to cleaning the whole text block so no glyphs are left behind.
-    if (masked < Math.max(10, Math.round(polyAreaPx * 0.01))) {
-      mask.fill(0);
-      masked = 0;
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          if (pointInPoly(x + 0.5, y + 0.5, poly)) { mask[y * w + x] = 1; masked++; }
+    // Phase 4.2: remove connected components that are mostly outside the text
+    // polygon, or that touch the working-window border (artwork/bubble lines).
+    // Keep components that lie fully inside the polygon, even near the edge.
+    const _ccVisited = new Uint8Array(_n);
+    for (let i = 0; i < _n; i++) {
+      if (!mask[i] || _ccVisited[i]) continue;
+      const stack = [i];
+      const comp = [];
+      _ccVisited[i] = 1;
+      let outside = 0;
+      let touchesBorder = false;
+      while (stack.length) {
+        const idx = stack.pop();
+        comp.push(idx);
+        const cx = idx % w;
+        const cy = (idx - cx) / w;
+        if (cx === 0 || cy === 0 || cx === w - 1 || cy === h - 1) touchesBorder = true;
+        if (!pointInPoly(cx + 0.5, cy + 0.5, poly)) outside++;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (!dx && !dy) continue;
+            const nx = cx + dx;
+            const ny = cy + dy;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+            const nidx = ny * w + nx;
+            if (!mask[nidx] || _ccVisited[nidx]) continue;
+            _ccVisited[nidx] = 1;
+            stack.push(nidx);
+          }
         }
       }
+      const remove = touchesBorder && outside > 0
+        ? true
+        : (comp.length > 0 && outside / comp.length > 0.3);
+      if (remove) {
+        for (const idx of comp) { mask[idx] = 0; masked--; }
+      }
+    }
+    // Phase 5.0.11 (P0.6): the whole-polygon fallback is removed. When the
+    // colour mask is too small to trust, stop and keep the original pixels.
+    if (masked < Math.max(10, Math.round(polyAreaPx * 0.01))) {
+      recordCleanSafety(r, { ...safety, status: 'uncertain', reasons: ['mask-too-small'] });
+      return;
     }
     if (!masked) return;
     // Grow the mask a little to swallow anti-aliased edges and glow halos.
     // The strength slider adds or removes a few extra pixels around letters.
     // Two-buffer dilation instead of copying the mask on every pass.
-    const _preDilateMask = Uint8Array.from(mask);
-    const _preDilateArea = masked;
     mask = dilateMask(mask, w, h, dil);
+    // Phase 5.0.11 (P0.4): every grow/dilate pass is clipped to the Safe Interior.
+    clipMaskToPolygon(mask, w, h, poly);
     masked = 0;
     for (let i = 0; i < mask.length; i++) if (mask[i]) masked++;
-    // Phase 4.2: cap mask expansion to 2x the pre-dilation area.
-    if (_preDilateArea > 0 && masked > _preDilateArea * 2) {
-      mask = _preDilateMask;
-      masked = _preDilateArea;
-      try { console.warn('Smart Mask: expansion capped to 2x (kept original mask)'); } catch {}
+    // Phase 5.0.11 (P0.7): an empty or abnormal mask is not cleaned.
+    const coverageCheck = checkMaskCoverage(mask, w, h, polyAreaPx);
+    if (!coverageCheck.ok) {
+      recordCleanSafety(r, {
+        ...safety,
+        status: coverageCheck.reason === 'mask-empty' ? 'invalid' : 'uncertain',
+        reasons: [coverageCheck.reason],
+      });
+      return;
     }
 
     const n = w * h;
@@ -1159,40 +1453,57 @@ function inpaintRegion(ctx, r, srcCanvas = null) {
     for (let i = 0; i < n; i++) { const j = i * 4; srcR[i] = d[j]; srcG[i] = d[j + 1]; srcB[i] = d[j + 2]; }
     // Fill the erased pixels with the mode picked in the Cleaning settings
     // (auto / flat / gradient / texture / edge / adaptive).
-    fillInpaint(R, G, B, mask, w, h, state.clean.mode, strength, glowLike ? 7 : 4, srcR, srcG, srcB);
+    // Phase 5.0.14 (F-04): the inpaint ring is sampled inside the Safe Interior only.
+    fillInpaint(R, G, B, mask, w, h, state.clean.mode, strength, glowLike ? 7 : 4, srcR, srcG, srcB, _polyMask);
+    // Phase 5.0.11 (P0.4/P0.5): keep a copy of the destination window and
+    // verify after writing that only mask pixels inside the Safe Interior changed.
+    const destBefore = Uint8ClampedArray.from(dest);
     for (let i = 0; i < n; i++) {
       if (!mask[i]) continue;
       const j = i * 4;
-      d[j] = Math.round(clamp(R[i], 0, 255));
-      d[j + 1] = Math.round(clamp(G[i], 0, 255));
-      d[j + 2] = Math.round(clamp(B[i], 0, 255));
-      d[j + 3] = 255;
+      dest[j] = Math.round(clamp(R[i], 0, 255));
+      dest[j + 1] = Math.round(clamp(G[i], 0, 255));
+      dest[j + 2] = Math.round(clamp(B[i], 0, 255));
+      dest[j + 3] = 255;
     }
-    ctx.putImageData(img, x0, y0);
+    let outsideMaskChanged = 0;
+    for (let i = 0; i < n; i++) {
+      if (mask[i]) continue;
+      const j = i * 4;
+      if (dest[j] !== destBefore[j] || dest[j + 1] !== destBefore[j + 1]
+        || dest[j + 2] !== destBefore[j + 2] || dest[j + 3] !== destBefore[j + 3]) outsideMaskChanged++;
+    }
+    if (outsideMaskChanged > 0) {
+      recordCleanSafety(r, { ...safety, status: 'rejected', reasons: ['outside-mask-changed'] });
+      return;
+    }
+    ctx.putImageData(destImg, x0, y0);
     // Remember the cleaned result, so a moved or resized bubble keeps the same
     // cleaned background instead of a flat colour patch.
     const curRot = Number(r.rot) || 0;
     const modeKey = state.clean.mode + ':' + strength;
     if (!r.moved && !r._noPatch && (!r._patch || r._patchRot !== curRot || r._patchModeKey !== modeKey)) {
-      capturePatch(ctx, r, mask, x0, y0, w, h);
+      capturePatch(ctx, r, mask, x0, y0, w, h, safety.safePoly);
       r._patchRot = curRot;
       r._patchModeKey = modeKey;
     }
   } catch (err) {
-    // Never paint a flat polygon over the artwork when inpainting fails: try
-    // a local diffusion repair on the box, and if that fails too leave the
-    // original pixels untouched.
-    try { inpaintRect(ctx, r.box, srcCanvas); } catch {}
+    // Phase 5.0.11 (P0.6/P0.7): no whole-box or whole-polygon paint on
+    // failure. The original pixels stay untouched and the failure is reported.
+    if (r) {
+      r._cleanSafety = { status: 'rejected', reasons: ['inpaint-error'], margin: 0 };
+      r._cleanSafetyKey = 'rejected:inpaint-error';
+    }
     if (!inpaintRegion._warned) {
       inpaintRegion._warned = true;
-      console.warn('inpaintRegion: ใช้การซ่อมพื้นแบบแพร่สีแทน (ไม่ได้ทาสีทับทั้งรูปทรง)', err);
+      console.warn('inpaintRegion: ซ่อมพื้นไม่สำเร็จ จึงคงภาพต้นฉบับบริเวณนั้นไว้', err);
     }
   }
 }
 
 // Save the cleaned pixels of one region into a small canvas stored on the
 // region. Offsets are relative to the region box at the time of cleaning.
-function capturePatch(ctx, r, mask, x0, y0, w, h) {
+function capturePatch(ctx, r, mask, x0, y0, w, h, safeShape = null) {
   let minX = w;
   let minY = h;
   let maxX = -1;
@@ -1213,6 +1524,9 @@ function capturePatch(ctx, r, mask, x0, y0, w, h) {
   c.width = pw;
   c.height = ph;
   c.getContext('2d').drawImage(ctx.canvas, x0 + minX, y0 + minY, pw, ph, 0, 0, pw, ph);
+  // Phase 5.0.14 (F-06): no fallback to the full bubble polygon. Without a
+  // verified Safe Interior outline there is nothing safe to capture, so skip.
+  if (!Array.isArray(safeShape) || safeShape.length < 3) return;
   r._patch = {
     canvas: c,
     ox: (x0 + minX) - r.box.x,
@@ -1221,7 +1535,9 @@ function capturePatch(ctx, r, mask, x0, y0, w, h) {
     h: ph,
     // Geometry at the time of cleaning, so the patch can follow the bubble.
     box: { ...r.box },
-    shape: Array.isArray(bubblePoly(r)) ? bubblePoly(r).map(([x, y]) => [x, y]) : null,
+    // Phase 5.0.11 (P0.4): the patch outline is the Safe Interior, never the
+    // full bubble polygon.
+    shape: safeShape.map(([x, y]) => [x, y]),
     rot: Number(r.rot) || 0,
   };
 }
@@ -1251,25 +1567,40 @@ function patchPoly(p, r) {
 function drawPatch(ctx, r) {
   const p = r._patch;
   if (!p || !p.canvas || !p.box || p.box.w < 1 || p.box.h < 1) return;
+  const W = ctx.canvas.width;
+  const H = ctx.canvas.height;
   const base = p.box;
   const b = r.box;
   const sx = b.w / base.w;
   const sy = b.h / base.h;
   const drot = (Number(r.rot) || 0) - (Number(p.rot) || 0);
   const nc = boxCenter(b);
-  ctx.save();
+  // Phase 5.0.14 (F-01): re-validate the CURRENT geometry before any pixel is
+  // written. A stale validation result from the original capture is never
+  // trusted: the mapped patch outline and the current bubble boundary must
+  // both pass the Safety Gate, otherwise nothing is drawn.
   const poly = patchPoly(p, r);
-  if (poly) {
-    const [pcx, pcy] = polyCenter(poly);
+  const pv = poly ? validateCleaningPolygon(poly, W, H) : null;
+  if (!pv || pv.status !== 'verified') {
+    recordCleanSafety(r, { status: 'invalid', reasons: ['invalid-patch-boundary'], margin: 0 });
+    return;
+  }
+  const safety = evaluateCleanSafety(r, W, H);
+  recordCleanSafety(r, safety);
+  if (safety.status !== 'verified' || !safety.safePoly) return;
+  ctx.save();
+  const clipTo = (pts) => {
     ctx.beginPath();
-    poly.forEach(([x, y], i) => {
-      const gx = pcx + (x - pcx) * 1.02;
-      const gy = pcy + (y - pcy) * 1.02;
-      if (i) ctx.lineTo(gx, gy); else ctx.moveTo(gx, gy);
+    pts.forEach(([x, y], i) => {
+      if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
     });
     ctx.closePath();
     ctx.clip();
-  }
+  };
+  // Clip to the current Safe Interior AND to the mapped patch outline. Both
+  // must pass; the old safe shape alone is not trusted.
+  clipTo(safety.safePoly);
+  clipTo(poly);
   if (drot) {
     ctx.translate(nc[0], nc[1]);
     ctx.rotate(degRad(drot));
@@ -1295,19 +1626,29 @@ function inpaintRect(ctx, box, srcCanvas = null) {
   try {
     const W = ctx.canvas.width;
     const H = ctx.canvas.height;
-    let bx0 = clamp(Math.floor(box.x), 0, W - 1);
-    let by0 = clamp(Math.floor(box.y), 0, H - 1);
-    let bx1 = clamp(Math.ceil(box.x + box.w) - 1, 0, W - 1);
-    let by1 = clamp(Math.ceil(box.y + box.h) - 1, 0, H - 1);
-    const stStrength = clamp(Number(state.clean.strength) || 0, 0, 100);
-    // Higher strength grows the repaired area a little beyond the box line.
-    const grow = Math.round(clamp(stStrength - 50, 0, 50) / 25);
-    if (grow) {
-      bx0 = clamp(bx0 - grow, 0, W - 1);
-      by0 = clamp(by0 - grow, 0, H - 1);
-      bx1 = clamp(bx1 + grow, 0, W - 1);
-      by1 = clamp(by1 + grow, 0, H - 1);
+    // Phase 5.0.11 (P0.4/P0.7): validate the manual box first. Invalid or
+    // oversized boxes are ignored; the artwork stays untouched.
+    if (!box || !Number.isFinite(box.x) || !Number.isFinite(box.y)
+      || !Number.isFinite(box.w) || !Number.isFinite(box.h)) return;
+    // Phase 5.0.14 (F-02): a manual box is an explicit user selection, not a
+    // bubble boundary. It must still pass polygon/box validation and the
+    // write is verified to stay inside the box before it is committed.
+    const boxPoly = [[box.x, box.y], [box.x + box.w, box.y], [box.x + box.w, box.y + box.h], [box.x, box.y + box.h]];
+    const boxCheck = validateCleaningPolygon(boxPoly, W, H, { minAreaPx: 9, minFillRatio: 0.99 });
+    if (!boxCheck || boxCheck.status !== 'verified' || !(box.w >= 3 && box.h >= 3)
+      || box.w * box.h > W * H * CLEAN_SAFETY.maxBoxPageRatio) {
+      if (!inpaintRect._warnedBox) {
+        inpaintRect._warnedBox = true;
+        console.warn('inpaintRect: กรอบคลีนไม่ผ่านการตรวจสอบ (ขนาด/พิกัดผิดปกติ) จึงข้ามกรอบนี้');
+      }
+      return;
     }
+    const bx0 = clamp(Math.floor(box.x), 0, W - 1);
+    const by0 = clamp(Math.floor(box.y), 0, H - 1);
+    const bx1 = clamp(Math.ceil(box.x + box.w) - 1, 0, W - 1);
+    const by1 = clamp(Math.ceil(box.y + box.h) - 1, 0, H - 1);
+    // Phase 5.0.11 (P0.4): the repair mask stays inside the manual box. The
+    // old grow (expand 1-2 px beyond the box at high strength) is removed.
     const rw = bx1 - bx0 + 1;
     const rh = by1 - by0 + 1;
     if (rw < 3 || rh < 3) return;
@@ -1321,6 +1662,10 @@ function inpaintRect(ctx, box, srcCanvas = null) {
     const srcCtx = srcCanvas && srcCanvas !== ctx.canvas ? srcCanvas.getContext('2d', { willReadFrequently: true }) : ctx;
     const img = srcCtx.getImageData(x0, y0, w, h);
     const d = img.data;
+    // Read the current destination before writing, so cleaning one area does
+    // not overwrite pixels cleaned earlier in neighbouring areas.
+    const destImg = ctx.getImageData(x0, y0, w, h);
+    const dest = destImg.data;
     const rx = bx0 - x0;
     const ry = by0 - y0;
 
@@ -1355,8 +1700,25 @@ function inpaintRect(ctx, box, srcCanvas = null) {
     for (const e of buckets.values()) if (!best || e.n > best.n) best = e;
     const cmode = state.clean.mode || 'auto';
     if (best && total >= 8 && best.n / total >= 0.8 && (cmode === 'auto' || cmode === 'flat' || cmode === 'adaptive')) {
+      // Phase 5.0.14 (F-02): verify after the flat fill that no pixel outside
+      // the user box changed; restore the previous pixels if anything leaked.
+      const beforeFlat = Uint8ClampedArray.from(dest);
       ctx.fillStyle = rgbToHex(best.r / best.n, best.g / best.n, best.b / best.n);
       ctx.fillRect(bx0, by0, rw, rh);
+      const afterFlat = ctx.getImageData(x0, y0, w, h).data;
+      let leaked = 0;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (x >= rx && x < rx + rw && y >= ry && y < ry + rh) continue;
+          const j = (y * w + x) * 4;
+          if (afterFlat[j] !== beforeFlat[j] || afterFlat[j + 1] !== beforeFlat[j + 1]
+            || afterFlat[j + 2] !== beforeFlat[j + 2] || afterFlat[j + 3] !== beforeFlat[j + 3]) leaked++;
+        }
+      }
+      if (leaked > 0) {
+        ctx.putImageData(destImg, x0, y0);
+        console.warn('inpaintRect: พิกเซลนอกกรอบเปลี่ยน จึงคืนภาพเดิม (' + leaked + ' px)');
+      }
       return;
     }
 
@@ -1389,17 +1751,34 @@ function inpaintRect(ctx, box, srcCanvas = null) {
     const srcR2 = new Float32Array(n), srcG2 = new Float32Array(n), srcB2 = new Float32Array(n);
     for (let i = 0; i < n; i++) { const j = i * 4; srcR2[i] = d[j]; srcG2[i] = d[j + 1]; srcB2[i] = d[j + 2]; }
     fillInpaint(R, G, B, mask, w, h, state.clean.mode, state.clean.strength, 4, srcR2, srcG2, srcB2);
+    // Phase 5.0.14 (F-02): keep a copy and verify only box pixels change
+    // before the result is committed to the canvas.
+    const destBeforeDiff = Uint8ClampedArray.from(dest);
     for (let y = ry; y < ry + rh; y++) {
       for (let x = rx; x < rx + rw; x++) {
         const i = y * w + x;
         const j = i * 4;
-        d[j] = Math.round(clamp(R[i], 0, 255));
-        d[j + 1] = Math.round(clamp(G[i], 0, 255));
-        d[j + 2] = Math.round(clamp(B[i], 0, 255));
-        d[j + 3] = 255;
+        if (!mask[i]) continue;
+        dest[j] = Math.round(clamp(R[i], 0, 255));
+        dest[j + 1] = Math.round(clamp(G[i], 0, 255));
+        dest[j + 2] = Math.round(clamp(B[i], 0, 255));
+        dest[j + 3] = 255;
       }
     }
-    ctx.putImageData(img, x0, y0);
+    let outsideBoxChanged = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (x >= rx && x < rx + rw && y >= ry && y < ry + rh) continue;
+        const j = (y * w + x) * 4;
+        if (dest[j] !== destBeforeDiff[j] || dest[j + 1] !== destBeforeDiff[j + 1]
+          || dest[j + 2] !== destBeforeDiff[j + 2] || dest[j + 3] !== destBeforeDiff[j + 3]) outsideBoxChanged++;
+      }
+    }
+    if (outsideBoxChanged > 0) {
+      console.warn('inpaintRect: พิกเซลนอกกรอบเปลี่ยน จึงไม่เขียนผล (' + outsideBoxChanged + ' px)');
+      return;
+    }
+    ctx.putImageData(destImg, x0, y0);
   } catch (err) {
     // No flat paint fallback: leave the artwork untouched and report it.
     if (!inpaintRect._warned) {
@@ -1700,8 +2079,55 @@ function erasePath(ctx, r) {
 // anti-aliased rim of the old letters is covered too (clean in one pass).
 function fillErase(ctx, r, cover = false) {
   const alpha = fillAlpha(r);
-  const [ecx, ecy] = boxCenter(r.box);
+  const W = ctx.canvas.width;
+  const H = ctx.canvas.height;
+  const b = r && r.box;
+  const validBox = Boolean(b) && Number.isFinite(b.x) && Number.isFinite(b.y)
+    && Number.isFinite(b.w) && Number.isFinite(b.h) && b.w >= 3 && b.h >= 3
+    && b.w * b.h <= W * H * CLEAN_SAFETY.maxBoxPageRatio
+    && b.x >= 0 && b.y >= 0 && b.x + b.w <= W && b.y + b.h <= H;
+  if (!validBox) {
+    recordCleanSafety(r, { status: 'invalid', reasons: ['invalid-box'], margin: 0 });
+    return;
+  }
+  const [ecx, ecy] = boxCenter(b);
   const rot = Number(r.rot) || 0;
+  if (cover) {
+    // place:'box' is an explicit whole-box override chosen by the user.
+    // Phase 5.0.11: no boundary is guessed here; it stays a manual box fill.
+    // Phase 5.0.14 (F-02): the box must pass polygon/page validation and the
+    // fill is clipped to the box outline (including when it is rotated), so no
+    // pixel outside the user selection can change.
+    const coverPoly = [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x, b.y + b.h]];
+    const coverCheck = validateCleaningPolygon(coverPoly, W, H, { minAreaPx: 9, minFillRatio: 0.99 });
+    if (!coverCheck || coverCheck.status !== 'verified' || b.w * b.h > W * H * CLEAN_SAFETY.maxBoxPageRatio) {
+      recordCleanSafety(r, { status: 'invalid', reasons: ['invalid-box'], margin: 0 });
+      return;
+    }
+    ctx.save();
+    if (rot) {
+      ctx.translate(ecx, ecy);
+      ctx.rotate(degRad(rot));
+      ctx.translate(-ecx, -ecy);
+    }
+    ctx.beginPath();
+    coverPoly.forEach(([x, y], i) => { if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
+    ctx.closePath();
+    ctx.clip();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = r.fill;
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.globalAlpha = 1;
+    ctx.restore();
+    return;
+  }
+  // Phase 5.0.11 (P0.2/P0.3/P0.5/P0.6): the automatic/shape fill uses only the
+  // validated Safe Interior. No stroke on the outline (it used to paint over
+  // the bubble border) and no whole-polygon inset fallback. If the boundary
+  // is not verified, nothing is painted and the original stays untouched.
+  const safety = evaluateCleanSafety(r, W, H);
+  recordCleanSafety(r, safety);
+  if (safety.status !== 'verified' || !safety.safePoly) return;
   ctx.save();
   if (rot) {
     // Rotate the fill patch with the bubble, around the box centre.
@@ -1709,43 +2135,28 @@ function fillErase(ctx, r, cover = false) {
     ctx.rotate(degRad(rot));
     ctx.translate(-ecx, -ecy);
   }
-  if (cover) {
-    // Solid patch over the whole box rectangle.
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = r.fill;
-    ctx.fillRect(r.box.x, r.box.y, r.box.w, r.box.h);
-    ctx.globalAlpha = 1;
-    ctx.restore();
-    return;
-  }
-  erasePath(ctx, r);
+  ctx.beginPath();
+  safety.safePoly.forEach(([x, y], i) => { if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
+  ctx.closePath();
   ctx.globalAlpha = alpha;
   ctx.fillStyle = r.fill;
   ctx.fill();
-  ctx.strokeStyle = r.fill;
-  ctx.lineJoin = 'round';
-  ctx.lineWidth = Math.max(2, Math.min(r.box.w, r.box.h) * 0.02);
-  ctx.stroke();
-  // Safety net: also clean the central part of the box, in case the bubble
-  // polygon misses a line of text. Speech bubbles use a 15% inset so the
-  // corners stay inside the round outline; rectangular boxes can use more.
-  if (bubblePoly(r)) {
-    const k = r.kind === 'narration' || r.kind === 'sign' ? 0.06 : r.kind === 'sfx' ? 0.1 : 0.15;
-    const inset = Math.min(r.box.w, r.box.h) * k;
-    const w = r.box.w - inset * 2;
-    const h = r.box.h - inset * 2;
-    if (w > 2 && h > 2) {
-      ctx.beginPath();
-      roundRectPath(ctx, r.box.x + inset, r.box.y + inset, w, h, Math.min(w, h) * 0.12);
-      ctx.fill();
-    }
-  }
   ctx.globalAlpha = 1;
   ctx.restore();
 }
 
 function hasContent(r) {
   return Boolean((r.translation || '').trim() || r.image);
+}
+
+// A page can be exported when it has translated text, manual cleaning, or a
+// real applied cleaning box result (so cleaning can be done before text).
+function pageHasOutput(page) {
+  if (!page) return false;
+  if ((page.regions || []).some((r) => r && hasContent(r))) return true;
+  if ((page.cleans || []).length) return true;
+  if (page.imgClean) return true;
+  return Array.isArray(page.cleaningBoxes) && page.cleaningBoxes.some((b) => b && b.status === CLEAN_STATUS.APPLIED);
 }
 
 function fillAlpha(r = null) {
@@ -1787,6 +2198,25 @@ function recleanRegion(page, r, silent = false) {
     r.artBg = !sampled.uniform;
     if (!state.style.boxTouched) r.fill = sampled.hex;
   }
+  // Sync the linked CleaningBox to the current text geometry (explicit user
+  // re-clean). A normal text edit/move never does this.
+  ensurePageModel(page);
+  const cb = (page.cleaningBoxes || []).find((b) => b && b.legacyRegionId === r.id);
+  if (cb) {
+    updateCleaningBox(page, cb.id, {
+      geometry: r.box,
+      polygon: bubblePoly(r),
+      shapeFrac: r.shapeFrac,
+      place: r.place || 'auto',
+      shapeStyle: r.shapeStyle || 'auto',
+      fill: r.fill,
+      artBg: r.artBg,
+      settings: { place: r.place || 'auto', shapeStyle: r.shapeStyle || 'auto', fill: r.fill, artBg: r.artBg },
+      resetResult: true,
+      status: CLEAN_STATUS.PENDING,
+    });
+  }
+  page._cleaningLayerKey = null;
   drawBase(page);
   applyOverlayFonts(page);
   updateBubbleTools(page);
@@ -1796,9 +2226,28 @@ function recleanRegion(page, r, silent = false) {
   }
 }
 
-function cleanRegion(ctx, r, srcCanvas = null) {
+function cleanRegion(ctx, r, srcCanvas = null, page = null) {
   const place = r.place || 'auto';
   if (place === 'none') return; // keep the original artwork, text is drawn on top
+  // Phase 5.0.14 (F-03): overlap guard. There is no separate bubble-ID
+  // metadata, so a region whose boundary overlaps another visible region with
+  // content fails safe instead of letting one bubble clean across another.
+  if (page && Array.isArray(page.regions) && r && r.box) {
+    const rectOf = (reg) => [[reg.box.x, reg.box.y], [reg.box.x + reg.box.w, reg.box.y], [reg.box.x + reg.box.w, reg.box.y + reg.box.h], [reg.box.x, reg.box.y + reg.box.h]];
+    let myPoly = null;
+    try { myPoly = bubblePoly(r); } catch {}
+    if (!myPoly) myPoly = rectOf(r);
+    for (const o of page.regions) {
+      if (!o || o === r || o.visible === false || !o.box || !hasContent(o)) continue;
+      let oPoly = null;
+      try { oPoly = bubblePoly(o); } catch {}
+      if (!oPoly) oPoly = rectOf(o);
+      if (polygonsOverlap(myPoly, oPoly)) {
+        recordCleanSafety(r, { status: 'uncertain', reasons: ['overlap-region'], margin: 0 });
+        return;
+      }
+    }
+  }
   if (r.moved && place === 'auto' && (r.shapeStyle || 'auto') === 'auto' && r._patch && !state.style.boxTouched) {
     // A cleaned bubble keeps its cleaned artwork when it is moved or resized,
     // instead of getting covered by a flat colour patch.
@@ -1859,10 +2308,216 @@ function foreignRegionsFor(page) {
   return out;
 }
 
-// The artwork used as the base for drawing: the original page, or the page
-// after manual mask cleaning when the user applied one.
+/* =========================================================
+   Phase 5.0.18 — separated page model + persistent cleaning layer
+
+   Original image (page.img / page.originalImage)
+        -> persistent Cleaning Layer (page.cleaningLayer)
+        -> Text Layer (page.regions / page.textBoxes)
+        -> Display / Export
+
+   The cleaning layer is built from page.cleaningBoxes + page.cleans once and
+   cached. Its cache key contains no text fields, so editing text never
+   re-runs cleaning. The original image is never written to.
+   ========================================================= */
+
+function ensurePageModel(page) {
+  if (!page) return page;
+  migratePageModel(page);
+  if (!page.originalImage) page.originalImage = page.img;
+  if (page.cleaningLayer === undefined) page.cleaningLayer = page.imgClean || null;
+  return page;
+}
+
+function cleaningInputKey(page) {
+  ensurePageModel(page);
+  const boxes = (page.cleaningBoxes || [])
+    .filter((b) => b && b.kind === 'region')
+    .map((b) => [
+      b.id, b.box.x, b.box.y, b.box.w, b.box.h, b.settings.place, b.settings.shapeStyle,
+      b.settings.fill, b.settings.artBg ? 1 : 0, b.cleaningMode, b.rot || 0, b.glow ? 1 : 0,
+      b.cleanConfidence === undefined ? '' : b.cleanConfidence,
+      b.polygon ? JSON.stringify(b.polygon) : '',
+      b.shapeFrac ? JSON.stringify(b.shapeFrac) : '',
+      b.reverted ? 'reverted' : '',
+      b.pendingApply ? 'pendingApply' : '',
+      b.result && b.result.kind === 'mask' && b.result.patch ? (b.result.patch.id || 'mask-patch') : '',
+      b.status,
+    ]);
+  const skippedManual = new Set((page.cleaningBoxes || [])
+    .filter((b) => b && b.kind === 'manual' && (b.reverted || b.pendingApply) && b.legacyCleanId)
+    .map((b) => b.legacyCleanId));
+  const cleans = (page.cleans || [])
+    .filter((c) => c && !skippedManual.has(c.id))
+    .map((c) => [c.id, c.box.x, c.box.y, c.box.w, c.box.h]);
+  return JSON.stringify({
+    v: 2, mode: state.clean.mode, strength: state.clean.strength,
+    boxTouched: Boolean(state.style.boxTouched),
+    boxes, cleans, imgClean: page._imgCleanRev || 0,
+  });
+}
+
+// Cheap content hash of one box rectangle, used to prove a cleaning result
+// really changed pixels before a box is marked Applied.
+function boxSignature(ctx, box, W, H) {
+  try {
+    const x0 = clamp(Math.floor(box.x), 0, W - 1);
+    const y0 = clamp(Math.floor(box.y), 0, H - 1);
+    const x1 = clamp(Math.ceil(box.x + box.w), 1, W);
+    const y1 = clamp(Math.ceil(box.y + box.h), 1, H);
+    const w = x1 - x0;
+    const h = y1 - y0;
+    if (w < 1 || h < 1) return 'empty';
+    const d = ctx.getImageData(x0, y0, w, h).data;
+    let hsh = 2166136261;
+    const step = Math.max(1, Math.floor(d.length / 16384));
+    for (let i = 0; i < d.length; i += step) hsh = Math.imul(hsh ^ d[i], 16777619);
+    return hsh >>> 0;
+  } catch {
+    return 'err';
+  }
+}
+
+// Keep CleaningBox settings in sync with legacy region settings that the
+// existing UI still edits (place / shapeStyle / fill / artBg). Text content,
+// font, colour and geometry are intentionally NOT copied.
+function syncCleaningBoxSettings(page) {
+  ensurePageModel(page);
+  const byId = new Map((page.regions || []).map((r) => [r && r.id, r]));
+  for (const b of page.cleaningBoxes || []) {
+    if (!b || b.kind !== 'region') continue;
+    const r = byId.get(b.legacyRegionId);
+    if (!r || !b.settings) continue;
+    const next = { place: r.place || 'auto', shapeStyle: r.shapeStyle || 'auto', fill: r.fill || '#ffffff', artBg: Boolean(r.artBg) };
+    if (b.settings.place !== next.place || b.settings.shapeStyle !== next.shapeStyle
+      || b.settings.fill !== next.fill || Boolean(b.settings.artBg) !== next.artBg) {
+      updateCleaningBox(page, b.id, { settings: next });
+    }
+  }
+}
+
+function ensureCleaningLayer(page) {
+  ensurePageModel(page);
+  if (!page || !(page.width > 0) || !(page.height > 0)) return null;
+  syncCleaningBoxSettings(page);
+  const key = cleaningInputKey(page);
+  if (page._cleaningLayerKey === key && page.cleaningLayer !== undefined) {
+    return page.cleaningLayer;
+  }
+  const boxes = (page.cleaningBoxes || []).filter((b) => b && b.kind === 'region' && b.settings.place !== 'none' && !b.reverted && !b.pendingApply);
+  const skippedManual = new Set((page.cleaningBoxes || [])
+    .filter((b) => b && b.kind === 'manual' && (b.reverted || b.pendingApply) && b.legacyCleanId)
+    .map((b) => b.legacyCleanId));
+  const manualCleans = (page.cleans || []).filter((c) => c && c.box && !skippedManual.has(c.id));
+  const hasBaseClean = Boolean(page.imgClean);
+  const activeMaskPatches = (b) => Boolean(b && !b.reverted && !b.pendingApply
+    && b.result && b.result.kind === 'mask' && b.result.patch && b.result.patch.canvas);
+  const hasMaskResults = (page.cleaningBoxes || []).some(activeMaskPatches);
+  if (!boxes.length && !manualCleans.length && !hasBaseClean && !hasMaskResults) {
+    page.cleaningLayer = null;
+    page._cleaningLayerKey = key;
+    for (const b of page.cleaningBoxes || []) {
+      if (b && b.reverted && b.status !== CLEAN_STATUS.PENDING) {
+        setCleaningBoxStatus(page, b.id, CLEAN_STATUS.PENDING, { reasons: ['reverted'] });
+      } else if (b && b.pendingApply && b.status !== CLEAN_STATUS.PENDING) {
+        setCleaningBoxStatus(page, b.id, CLEAN_STATUS.PENDING, { reasons: ['needs-apply'] });
+      }
+    }
+    return null;
+  }
+  const layer = document.createElement('canvas');
+  layer.width = page.width;
+  layer.height = page.height;
+  const ctx = layer.getContext('2d', { willReadFrequently: true });
+  // Original image is the base and is never written to.
+  ctx.drawImage(page.img, 0, 0);
+  if (page.imgClean) ctx.drawImage(page.imgClean, 0, 0);
+  const orig = getSrcCanvas(page);
+  // Manual cleaning boxes (page.cleans + matching manual CleaningBox status).
+  for (const c of manualCleans) {
+    const before = boxSignature(ctx, c.box, page.width, page.height);
+    try { inpaintRect(ctx, c.box, orig); } catch { /* keep the original pixels */ }
+    const after = boxSignature(ctx, c.box, page.width, page.height);
+    const cb = (page.cleaningBoxes || []).find((b) => b && b.kind === 'manual' && b.legacyCleanId === c.id);
+    if (cb && !activeMaskPatches(cb)) {
+      setCleaningBoxStatus(page, cb.id, before !== after ? CLEAN_STATUS.APPLIED : CLEAN_STATUS.PENDING, { reasons: [] });
+    }
+  }
+  // Region cleaning boxes. Safety Gate inside cleanRegion is unchanged.
+  const specs = boxes.map((b) => cleaningSpecFor(b));
+  const safetyPage = { id: page.id, width: page.width, height: page.height, regions: specs, cleans: [] };
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i];
+    const spec = specs[i];
+    if (!spec) continue;
+    if (b.status === CLEAN_STATUS.BLOCKED || b.status === CLEAN_STATUS.ERROR) continue;
+    setCleaningBoxStatus(page, b.id, CLEAN_STATUS.PROCESSING, { reasons: [] });
+    const before = boxSignature(ctx, spec.box, page.width, page.height);
+    try {
+      cleanRegion(ctx, spec, orig, safetyPage);
+    } catch {
+      setCleaningBoxStatus(page, b.id, CLEAN_STATUS.ERROR, { reasons: ['clean-exception'] });
+      continue;
+    }
+    const safety = spec._cleanSafety;
+    const reasons = safety && Array.isArray(safety.reasons) ? safety.reasons.slice() : [];
+    const patchResult = spec._patch ? { patch: spec._patch, modeKey: spec._patchModeKey || null, rot: spec._patchRot ?? null } : null;
+    if (patchResult) b.result = { ...(b.result || {}), ...patchResult };
+    if (safety && safety.status && safety.status !== 'verified') {
+      setCleaningBoxStatus(page, b.id, reasons.includes('inpaint-error') ? CLEAN_STATUS.ERROR : CLEAN_STATUS.BLOCKED, { reasons });
+      continue;
+    }
+    const after = boxSignature(ctx, spec.box, page.width, page.height);
+    if (before !== after) {
+      setCleaningBoxStatus(page, b.id, CLEAN_STATUS.APPLIED, {
+        reasons: [],
+        result: { ...(b.result || {}), mode: state.clean.mode, strength: state.clean.strength, verified: true },
+      });
+    } else {
+      // No pixel change = no real result yet. Never report Applied without one.
+      setCleaningBoxStatus(page, b.id, CLEAN_STATUS.PENDING, {
+        reasons: [],
+        result: patchResult ? { ...(b.result || {}) } : null,
+      });
+    }
+  }
+  // Per-box Mask results (Phase 5.0.20): each CleaningBox owns its own mask
+  // patch (transparent outside the painted mask). Patches are composited on
+  // top of the shared base, so reverting/deleting one box never touches the
+  // pixels of another box. Reverted or pending boxes are skipped.
+  const maskOwners = new Set();
+  for (const b of page.cleaningBoxes || []) {
+    if (!activeMaskPatches(b)) continue;
+    const p = b.result.patch;
+    ctx.save();
+    if (Array.isArray(b.polygon) && b.polygon.length >= 3) {
+      ctx.beginPath();
+      b.polygon.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      ctx.closePath();
+      ctx.clip();
+    } else {
+      ctx.beginPath();
+      ctx.rect(b.box.x, b.box.y, b.box.w, b.box.h);
+      ctx.clip();
+    }
+    ctx.drawImage(p.canvas, p.x, p.y);
+    ctx.restore();
+    maskOwners.add(b.id);
+    setCleaningBoxStatus(page, b.id, CLEAN_STATUS.APPLIED, { reasons: [], result: { ...(b.result || {}), verified: true } });
+  }
+  page.cleaningLayer = layer;
+  // Recompute the key after the box statuses settled (pending -> applied/etc.)
+  page._cleaningLayerKey = cleaningInputKey(page);
+  return layer;
+}
+
+// The artwork used as the base for drawing: the persistent cleaning layer,
+// then the legacy manual mask result, then the untouched original image.
 function artSource(page) {
-  return (page && page.imgClean) || page.img;
+  if (!page) return page;
+  ensurePageModel(page);
+  if (page.cleaningLayer) return page.cleaningLayer;
+  return page.imgClean || page.img;
 }
 
 function drawBase(page) {
@@ -1871,19 +2526,18 @@ function drawBase(page) {
   if (!v) return;
   const ctx = v.canvas.getContext('2d');
   ctx.clearRect(0, 0, page.width, page.height);
-  ctx.drawImage(artSource(page), 0, 0);
-  if (state.showOriginal) return;
-  // Build the canvas of the untouched original page only when something needs
-  // cleaning, and let the repair read its colours from that original art.
+  if (state.showOriginal) {
+    ctx.drawImage(page.img, 0, 0);
+    return;
+  }
+  // Original -> persistent Cleaning Layer -> Text (overlay handles own text).
+  const layer = ensureCleaningLayer(page);
+  ctx.drawImage(layer || page.img, 0, 0);
   let origSrc = null;
   const origCanvas = () => (origSrc || (origSrc = getSrcCanvas(page)));
-  for (const r of page.regions) {
-    if (!r.visible || !hasContent(r)) continue;
-    cleanRegion(ctx, r, origCanvas());
-  }
-  for (const c of page.cleans || []) inpaintRect(ctx, c.box, origCanvas());
   // Foreign bubbles that overflow into this page (cross-page) are baked here,
   // since this page's own text is handled by the live overlay.
+  // Cross-page overlap is NOT checked (their coordinates live on another page).
   const foreign = foreignRegionsFor(page);
   for (const r of foreign) cleanRegion(ctx, r, origCanvas());
   for (const r of foreign) {
@@ -1996,14 +2650,14 @@ function drawRegionText(ctx, r, lay) {
 }
 
 // One part of the bubble text rendered as styled HTML (editor overlay).
-function stylePartNode(node, st, scale, fsize) {
+function stylePartNode(node, st, scale, fsize, lh = LINE_H) {
   const align = st.align === 'left' || st.align === 'right' ? st.align : 'center';
   node.style.fontSize = (fsize * scale) + 'px';
   node.style.fontFamily = fontStackFor(st);
   node.style.fontWeight = st.bold === false ? '500' : '700';
   node.style.fontStyle = st.italic ? 'italic' : 'normal';
   node.style.textAlign = align;
-  node.style.lineHeight = String(LINE_H);
+  node.style.lineHeight = String(lh);
   const c = strokeColorFor(st);
   const wantOutline = state.style.outline || Boolean(st.outlineColor);
   const gc = glowColorFor(st);
@@ -2359,19 +3013,27 @@ function cloneRegionShifted(r, dy) {
 // edited page's bubbles are left to the live overlay instead (avoid double).
 function paintPage(ctx, page, forExport = false, opts = {}) {
   const withText = opts.text !== false;
-  ctx.drawImage(artSource(page), 0, 0);
+  // Original -> persistent Cleaning Layer -> Text. The cleaning layer already
+  // includes this page's cleaning boxes and manual cleans, so it is not
+  // recomputed here.
+  const layer = ensureCleaningLayer(page);
+  ctx.drawImage(layer || page.img, 0, 0);
 
   const pageIndex = state.pages.indexOf(page);
   const cumBefore = (idx) => { let h = 0; for (let i = 0; i < idx; i++) h += state.pages[i].height; return h; };
   const dstTop = cumBefore(pageIndex);
 
-  // Gather every region that overlaps this page, including overflow from
-  // neighbouring pages (same dimensions only).
-  const renderRegions = [];
+  // Own page text is drawn on export and on non-active sheets (the active page
+  // shows its text in the live overlay).
+  const includeOwn = forExport || page.id !== state.currentId;
+  const ownRegions = includeOwn ? page.regions.filter((r) => r.visible && hasContent(r)) : [];
+
+  // Foreign pages' bubbles that overflow into this page (same dimensions only).
+  const foreignRegions = [];
   for (let k = 0; k < state.pages.length; k++) {
+    if (k === pageIndex) continue;
     const srcPage = state.pages[k];
     if (srcPage.width !== page.width || srcPage.height !== page.height) continue;
-    if (!forExport && srcPage.id === state.currentId) continue; // live overlay covers it
     const srcTop = cumBefore(k);
     const shift = srcTop - dstTop;
     for (const r of srcPage.regions) {
@@ -2379,21 +3041,16 @@ function paintPage(ctx, page, forExport = false, opts = {}) {
       const cTop = srcTop + r.box.y;
       const cBottom = cTop + r.box.h;
       if (cBottom <= dstTop || cTop >= dstTop + page.height) continue;
-      if (k === pageIndex) {
-        renderRegions.push(r);
-      } else {
-        const shifted = cloneRegionShifted(r, shift);
-        renderRegions.push(shifted);
-      }
+      foreignRegions.push(cloneRegionShifted(r, shift));
     }
   }
-
-  let origSrc = null;
-  const origCanvas = () => (origSrc || (origSrc = getSrcCanvas(page)));
-  for (const r of renderRegions) {
-    cleanRegion(ctx, r, origCanvas());
+  // Cross-page cleaning is applied on top of the layer and is not checked by
+  // the overlap guard (same documented limitation as before: NOT TESTED).
+  if (foreignRegions.length) {
+    const origCanvas = getSrcCanvas(page);
+    for (const r of foreignRegions) cleanRegion(ctx, r, origCanvas, null);
   }
-  for (const c of page.cleans || []) inpaintRect(ctx, c.box, origCanvas());
+  const renderRegions = [...foreignRegions, ...ownRegions];
   if (!withText) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -2436,13 +3093,16 @@ function renderPageCanvas(page, opts = {}) {
 }
 
 function exportPage(page) {
-  return renderPageCanvas(page).toDataURL('image/png');
+  // Phase 5.0.19: single-page PNG export also honors the "ใส่ข้อความแปล"
+  // toggle (off = cleaned artwork only), like ZIP and long-strip export.
+  return renderPageCanvas(page, { text: state.exportText !== false }).toDataURL('image/png');
 }
 
 // One tall webtoon image: every translated page stacked top to bottom.
 // Pages are rendered one at a time with a progress bar and a cancel button so
 // the browser is not overloaded by a long chapter.
 async function exportLongStrip() {
+  await ensureFontsReady();
   const pages = exportablePages();
   if (!pages.length) {
     toast('ยังไม่มีข้อความที่แปลแล้ว', true);
@@ -2566,6 +3226,49 @@ function positionBubble(page, r, el) {
   el.style.transformOrigin = 'center';
 }
 
+function textOverflowMessage(r, lay) {
+  if (!lay || !lay.overflow || !lay.overflow.any) return '';
+  const parts = [];
+  if (lay.overflow.x) parts.push('ข้อความล้นแนวนอน');
+  if (lay.overflow.y) parts.push('ข้อความล้นแนวตั้ง');
+  if (lay.autoFit && lay.overflow.autoFitClamped) parts.push('ย่อได้ไม่พอดีในขนาดต่ำสุดที่อ่านได้');
+  if (!lay.autoFit && lay.overflow.fontCapped) parts.push('ขนาดตัวอักษรที่ตั้งไว้ใหญ่กว่ากล่อง');
+  return 'คำเตือน: ' + parts.join(' · ') + ' — ปรับขนาดกล่อง ข้อความ หรือ Font Size (ระบบไม่ลดขนาดให้อัตโนมัติ)';
+}
+
+// Text Overflow Warning UI. Lives only in the editor overlay (never exported).
+function updateOverflowUi(el, region, lay) {
+  if (!el) return;
+  const on = Boolean(lay && lay.overflow && lay.overflow.any);
+  el.classList.toggle('text-overflow', on);
+  let badge = el.querySelector('.overflow-badge');
+  if (on) {
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'overflow-badge';
+      el.append(badge);
+    }
+    badge.textContent = 'ข้อความล้นกล่อง';
+    badge.hidden = false;
+    badge.title = textOverflowMessage(region, lay);
+  } else if (badge) {
+    badge.hidden = true;
+  }
+  el.dataset.overflow = on ? '1' : '0';
+  if (lay) {
+    el.dataset.effectiveFontSize = String(lay.effectiveFontSize);
+    el.dataset.autoFit = lay.autoFit ? '1' : '0';
+  }
+  if (els.textOverflowWarn) {
+    const sel = selectedRegion(currentPage());
+    if (sel && region && sel.id === region.id) {
+      const msg = textOverflowMessage(region, lay);
+      els.textOverflowWarn.hidden = !msg;
+      els.textOverflowWarn.textContent = msg;
+    }
+  }
+}
+
 function applyFontSize(page, region, el) {
   const overlayW = els.overlay.clientWidth;
   if (!overlayW) return;
@@ -2603,7 +3306,13 @@ function applyFontSize(page, region, el) {
   t.style.transform = textTransform(region);
   t.style.transformOrigin = 'center';
   t.style.overflow = 'visible';
-  t.style.lineHeight = String(LINE_H);
+  t.style.lineHeight = String(lay.lh || LINE_H);
+  // Text Wrapping: 'nowrap' keeps manual line breaks only; 'grapheme' can break
+  // between grapheme clusters; 'word' uses normal CSS wrapping (same tokens as
+  // the canvas layout).
+  t.style.whiteSpace = lay.wrap === 'nowrap' ? 'pre' : 'pre-wrap';
+  t.style.overflowWrap = lay.wrap === 'grapheme' ? 'anywhere' : 'normal';
+  t.style.wordBreak = lay.wrap === 'grapheme' ? 'break-all' : 'normal';
   // Same top room as the canvas draw, so Thai top vowels/tones are not clipped.
   t.style.boxSizing = 'border-box';
   t.style.paddingTop = ((lay.topPad || fsize * TOP_MARK) * scale) + 'px';
@@ -2630,7 +3339,7 @@ function applyFontSize(page, region, el) {
         const seg = document.createElement('div');
         seg.className = 'bseg';
         seg.style.textAlign = align;
-        seg.style.lineHeight = String(LINE_H);
+        seg.style.lineHeight = String(lay.lh || LINE_H);
         const runs = runsOf(p);
         if (runs.length > 1) {
           runs.forEach((run, ri) => {
@@ -2639,12 +3348,12 @@ function applyFontSize(page, region, el) {
             span.className = 'brun';
             span.dataset.ri = String(ri);
             span.textContent = run.text;
-            stylePartNode(span, run.style, scale, run.fontSize);
+            stylePartNode(span, run.style, scale, run.fontSize, lay.lh || LINE_H);
             seg.append(span);
           });
         } else {
           seg.textContent = p.text;
-          stylePartNode(seg, runs[0].style, scale, runs[0].fontSize);
+          stylePartNode(seg, runs[0].style, scale, runs[0].fontSize, lay.lh || LINE_H);
         }
         t.append(seg);
       });
@@ -2657,9 +3366,9 @@ function applyFontSize(page, region, el) {
       if (runs.length > 1) {
         const spans = [...seg.querySelectorAll('.brun')];
         if (spans.length !== runs.length) return;
-        runs.forEach((run, ri) => stylePartNode(spans[ri], run.style, scale, run.fontSize));
+        runs.forEach((run, ri) => stylePartNode(spans[ri], run.style, scale, run.fontSize, lay.lh || LINE_H));
       } else {
-        stylePartNode(seg, runs[0].style, scale, runs[0].fontSize);
+        stylePartNode(seg, runs[0].style, scale, runs[0].fontSize, lay.lh || LINE_H);
       }
     });
     // Only the parts and runs carry colour, gradient, outline and glow.
@@ -2670,6 +3379,7 @@ function applyFontSize(page, region, el) {
     t.style.backgroundClip = '';
     t.style.textShadow = 'none';
     t.style.filter = '';
+    updateOverflowUi(el, region, lay);
     return;
   }
   // Back to one plain block: drop any styled blocks left in the DOM.
@@ -2710,6 +3420,7 @@ function applyFontSize(page, region, el) {
     }
     t.style.textShadow = shadows.length ? shadows.join(', ') : 'none';
   }
+  updateOverflowUi(el, region, lay);
 }
 
 function applyOverlayFonts(page) {
@@ -2939,6 +3650,17 @@ function buildBubble(page, region) {
     if (item && item.value !== value) item.value = value;
     syncEditorMeta(page);
     toggleButtons();
+    // Typing commits once the user pauses (debounced), so one edit is one
+    // history entry (never one entry per keystroke).
+    scheduleHistory(page);
+  });
+
+  text.addEventListener('blur', () => {
+    if (page._histTimer) {
+      clearTimeout(page._histTimer);
+      page._histTimer = null;
+      commitHistory(page);
+    }
   });
 
   text.addEventListener('keydown', (e) => {
@@ -2986,14 +3708,7 @@ function setCleanMode(on) {
   if (on) {
     const page = currentPage();
     if (!page) return;
-    if (state.pickColor) stopPickColor();
-    if (state.pickTextMode) stopPickTextMode();
-    state.cleanMode = true;
-    if (els.cleanToolBtn) els.cleanToolBtn.classList.add('active');
-    if (els.cleanBubbleBtn) els.cleanBubbleBtn.classList.add('active');
-    if (els.overlay) els.overlay.classList.add('cleaning');
-    renderOverlays(page);
-    toast('ลากกรอบบนรูปเพื่อคลีนข้อความที่ยังเหลืออยู่ · กดปุ่มอีกครั้งหรือ Esc เพื่อออก');
+    setEditorMode('clean');
   } else {
     stopCleanMode();
   }
@@ -3001,11 +3716,18 @@ function setCleanMode(on) {
 
 function stopCleanMode() {
   stopPickTextMode();
+  if (state.editorMode === 'clean') {
+    setEditorMode('text');
+    return;
+  }
   if (!state.cleanMode) return;
   state.cleanMode = false;
   if (els.cleanToolBtn) els.cleanToolBtn.classList.remove('active');
   if (els.cleanBubbleBtn) els.cleanBubbleBtn.classList.remove('active');
   for (const v of pageViews.values()) v.overlay.classList.remove('cleaning');
+  state.selectedCleanId = null;
+  state.polyEdit = false;
+  updateModeButtons();
   const page = currentPage();
   if (page) renderOverlays(page);
 }
@@ -3057,14 +3779,37 @@ function startCleanDrag(e, page, overlay) {
     const y = Math.min(start.y, last.y);
     const w = Math.abs(last.x - start.x);
     const h = Math.abs(last.y - start.y);
-    if (w < 6 || h < 6) return;
+    if (w < 6 || h < 6) {
+      // A click on empty artwork deselects the current Cleaning Box.
+      deselectCleanBox();
+      return;
+    }
     if (!Array.isArray(page.cleans)) page.cleans = [];
-    page.cleans.push({ id: uid(), box: { x, y, w, h } });
+    const cleanId = uid();
+    ensurePageModel(page);
+    // Mark the new manual clean as migrated before it enters page.cleans, so
+    // migratePageModel does not create a second CleaningBox for it.
+    if (!(page._migratedCleanIds instanceof Set)) page._migratedCleanIds = new Set();
+    page._migratedCleanIds.add(cleanId);
+    page.cleans.push({ id: cleanId, box: { x, y, w, h } });
+    const boxId = 'clean-manual-' + cleanId;
+    page.cleaningBoxes.push(createCleaningBox({ x, y, w, h }, {
+      id: boxId, kind: 'manual', legacyCleanId: cleanId, place: 'box',
+      status: CLEAN_STATUS.PENDING, result: { kind: 'manual' },
+    }));
+    state.selectedCleanId = boxId;
+    state.cleanMode = true;
+    state.editorMode = 'clean';
+    if (state.activeTab !== 'clean') setTab('clean');
+    page._cleaningLayerKey = null;
     commitHistory(page);
     drawBase(page);
+    updateModeButtons();
     renderOverlays(page);
+    renderCleanPanel();
     syncEditorMeta(page);
     toggleButtons();
+    updateUndoButtons();
   };
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp);
@@ -3141,7 +3886,7 @@ async function translatePickedBox(page, box) {
   try {
     const res = await fetch('/api/translate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...keyHeaders() },
       signal: ctrl.signal,
       body: JSON.stringify({
         image: cropBoxDataUrl(page, box),
@@ -3257,6 +4002,8 @@ async function translatePickedBox(page, box) {
     opacity: null,
   };
   page.regions.push(region);
+  ensurePageModel(page);
+  page._cleaningLayerKey = null;
   commitHistory(page);
   drawBase(page);
   renderOverlays(page);
@@ -3341,46 +4088,734 @@ function onOverlayClick(e) {
   toast('ใช้สี ' + r.fill + ' เป็นพื้นหลังกล่องแล้ว');
 }
 
+/* =========================================================
+   Phase 5.0.19 — Independent Cleaning Box UI
+
+   Cleaning boxes are edited only in Cleaning Mode. Text boxes are edited
+   only in Typesetting Mode. Switching mode never deletes data.
+   ========================================================= */
+
+const CLEAN_STATUS_LABEL = {
+  [CLEAN_STATUS.PENDING]: 'ยังไม่คลีน (ต้องกดคลีน)',
+  [CLEAN_STATUS.PROCESSING]: 'กำลังคลีน',
+  [CLEAN_STATUS.APPLIED]: 'คลีนแล้ว',
+  [CLEAN_STATUS.BLOCKED]: 'ถูกบล็อกโดย Safety Gate',
+  [CLEAN_STATUS.ERROR]: 'คลีนผิดพลาด',
+};
+
+function selectedCleanBox(page = currentPage()) {
+  if (!page || !state.selectedCleanId) return null;
+  return (page.cleaningBoxes || []).find((b) => b && b.id === state.selectedCleanId) || null;
+}
+
+function cleanBoxCorners(b) {
+  const g = b.box;
+  return [[g.x, g.y], [g.x + g.w, g.y], [g.x + g.w, g.y + g.h], [g.x, g.y + g.h]];
+}
+
+function cleanBoxPoly(b) {
+  if (Array.isArray(b.polygon) && b.polygon.length >= 3) return b.polygon;
+  return cleanBoxCorners(b);
+}
+
+// The legacy manual-clean array (page.cleans) still feeds the cleaning layer,
+// so a moved/resized manual CleaningBox writes its geometry back there.
+function syncManualCleanBox(page, b) {
+  if (!b || b.kind !== 'manual' || !b.legacyCleanId) return;
+  const c = (page.cleans || []).find((x) => x && x.id === b.legacyCleanId);
+  if (c) c.box = { x: b.box.x, y: b.box.y, w: b.box.w, h: b.box.h };
+}
+
+function updateModeButtons() {
+  const clean = state.editorMode === 'clean';
+  if (els.modeCleanBtn) {
+    els.modeCleanBtn.classList.toggle('active', clean);
+    els.modeCleanBtn.setAttribute('aria-pressed', String(clean));
+  }
+  if (els.modeTextBtn) {
+    els.modeTextBtn.classList.toggle('active', !clean);
+    els.modeTextBtn.setAttribute('aria-pressed', String(!clean));
+  }
+}
+
+function setEditorMode(mode) {
+  const next = mode === 'clean' ? 'clean' : 'text';
+  if (state.editorMode === next) return;
+  state.editorMode = next;
+  state.polyEdit = false;
+  state.selectedCleanId = null;
+  if (next === 'clean') {
+    state.selectedId = null;
+    if (state.pickColor) stopPickColor();
+    if (state.pickTextMode) stopPickTextMode();
+    state.cleanMode = true;
+    els.cleanToolBtn?.classList.add('active');
+    els.cleanBubbleBtn?.classList.add('active');
+    const page = currentPage();
+    if (els.overlay) els.overlay.classList.add('cleaning');
+    if (state.activeTab === 'boxes') setTab('clean');
+    updateModeButtons();
+    if (page) {
+      renderOverlays(page);
+      renderBubbleList(page);
+      drawBase(page);
+    }
+    toast('โหมดคลีน: ลากบนรูปเพื่อสร้าง Cleaning Box · คลิกเลือก · ลาก⠿เพื่อย้าย · ลากมุมเพื่อปรับขนาด');
+  } else {
+    state.cleanMode = false;
+    state.pickTextMode = false;
+    els.cleanToolBtn?.classList.remove('active');
+    els.cleanBubbleBtn?.classList.remove('active');
+    els.pickTextBtn?.classList.remove('active');
+    for (const v of pageViews.values()) v.overlay.classList.remove('cleaning', 'textpicking');
+    if (state.activeTab === 'clean') setTab('boxes');
+    updateModeButtons();
+    const page = currentPage();
+    if (page) {
+      renderOverlays(page);
+      renderBubbleList(page);
+    }
+    toast('โหมดจัดข้อความ: กด "เพิ่มกล่อง" เพื่อสร้าง Text Box แล้วพิมพ์ข้อความ');
+  }
+  updateCleanBoxPanel(currentPage());
+  updateUndoButtons();
+}
+
+function deselectCleanBox() {
+  if (!state.selectedCleanId && !state.polyEdit) return;
+  state.selectedCleanId = null;
+  state.polyEdit = false;
+  state.selectedVertex = null;
+  const page = currentPage();
+  if (page) renderOverlays(page);
+  updateCleanBoxPanel(page);
+}
+
+function selectCleanBox(id) {
+  const page = currentPage();
+  if (!page) return;
+  const b = (page.cleaningBoxes || []).find((x) => x && x.id === id);
+  if (!b) return;
+  if (state.selectedCleanId === id) return;
+  state.selectedCleanId = id;
+  state.polyEdit = false;
+  state.selectedVertex = null;
+  renderOverlays(page);
+  updateCleanBoxPanel(page);
+}
+
+function updateCleanBoxPanel(page = currentPage()) {
+  if (!els.cleanBoxPanel) return;
+  const b = selectedCleanBox(page);
+  els.cleanBoxPanel.hidden = !b;
+  if (els.cleanPreviewWrap) els.cleanPreviewWrap.hidden = true;
+  if (!b) return;
+  if (els.cleanBoxStatus) {
+    els.cleanBoxStatus.textContent = CLEAN_STATUS_LABEL[b.status] || b.status || 'pending';
+    els.cleanBoxStatus.className = 'bl-tag cs-' + (b.status || 'pending');
+  }
+  if (els.cleanBoxInfo) {
+    const reasons = Array.isArray(b.reasons) && b.reasons.length ? ' · ' + b.reasons.join(', ') : '';
+    const reverted = b.reverted ? ' · คืนค่าแล้ว (ยังไม่คลีน)' : '';
+    els.cleanBoxInfo.textContent = (b.kind === 'manual' ? 'คลีนเอง (กรอบสี่เหลี่ยม)' : 'จากกล่องข้อความ')
+      + ` · ${Math.round(b.box.x)},${Math.round(b.box.y)} · ${Math.round(b.box.w)}×${Math.round(b.box.h)}${reasons}${reverted}`;
+  }
+  if (els.applySelectedCleanBtn) els.applySelectedCleanBtn.disabled = false;
+  if (els.revertSelectedCleanBtn) els.revertSelectedCleanBtn.disabled = Boolean(b.reverted);
+  if (els.editCleanPolyBtn) {
+    els.editCleanPolyBtn.classList.toggle('active', state.polyEdit);
+    els.editCleanPolyBtn.textContent = state.polyEdit ? 'เสร็จแก้ Polygon' : 'แก้ Polygon';
+    els.editCleanPolyBtn.disabled = b.kind === 'manual';
+  }
+  if (els.resetCleanPolyBtn) els.resetCleanPolyBtn.disabled = b.kind === 'manual';
+  if (els.addCleanVertexBtn) els.addCleanVertexBtn.disabled = b.kind === 'manual' || !state.polyEdit;
+  if (els.removeCleanVertexBtn) els.removeCleanVertexBtn.disabled = b.kind === 'manual' || !state.polyEdit || state.selectedVertex === null;
+}
+
+function commitCleanChange(page, message) {
+  commitHistory(page);
+  drawBase(page);
+  renderOverlays(page);
+  updateCleanBoxPanel(page);
+  renderCleanPanel();
+  syncEditorMeta(page);
+  toggleButtons();
+  updateUndoButtons();
+  if (message) toast(message);
+}
+
+// Yields the box to the persistent layer: the layer recomputes and records the
+// real status (pending / applied / blocked / error).
+function finishCleanBoxGeometry(page, box, mode) {
+  updateCleaningBox(page, box.id, {
+    geometry: { ...box.box },
+    polygon: Array.isArray(box.polygon) ? box.polygon : null,
+    resetResult: true,
+    reverted: false,
+    pendingApply: true,
+    status: CLEAN_STATUS.PENDING,
+    reasons: ['needs-apply'],
+  });
+  syncManualCleanBox(page, box);
+  page._cleaningLayerKey = null;
+  page.cleaningLayer = null;
+  const msg = mode === 'move'
+    ? 'ย้าย Cleaning Box แล้ว — ผลคลีนเดิมถูกล้าง กด "คลีนกล่องนี้" เพื่อคลีนใหม่'
+    : 'ปรับขนาด Cleaning Box แล้ว — ผลคลีนเดิมถูกล้าง กด "คลีนกล่องนี้" เพื่อคลีนใหม่';
+  commitCleanChange(page, msg);
+}
+
+function startCleanBoxDrag(e, page, box, el, mode) {
+  if (e.button !== undefined && e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const rect = els.overlay.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const sx = page.width / rect.width;
+  const sy = page.height / rect.height;
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const b0 = { ...box.box };
+  const p0 = Array.isArray(box.polygon) && box.polygon.length >= 3 ? box.polygon.map(([x, y]) => [x, y]) : null;
+  const pointerId = e.pointerId;
+  let moved = false;
+  const applyEl = () => {
+    el.style.left = (box.box.x / page.width * 100) + '%';
+    el.style.top = (box.box.y / page.height * 100) + '%';
+    el.style.width = (box.box.w / page.width * 100) + '%';
+    el.style.height = (box.box.h / page.height * 100) + '%';
+    // Polygon follows the box (translated on move, scaled on resize).
+    if (p0) {
+      box.polygon = p0.map(([x, y]) => [
+        box.box.x + ((x - b0.x) / b0.w) * box.box.w,
+        box.box.y + ((y - b0.y) / b0.h) * box.box.h,
+      ]);
+    }
+  };
+  const onMove = (ev) => {
+    if (pointerId !== undefined && ev.pointerId !== undefined && ev.pointerId !== pointerId) return;
+    const dx = (ev.clientX - startX) * sx;
+    const dy = (ev.clientY - startY) * sy;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    if (mode === 'move') {
+      const g = sanitizeGeometry({ x: b0.x + dx, y: b0.y + dy, w: b0.w, h: b0.h }, page.width, page.height, 6);
+      if (!g) return;
+      box.box.x = g.x;
+      box.box.y = g.y;
+    } else {
+      const corner = mode.slice(-2);
+      const west = corner[1] === 'w';
+      const north = corner[0] === 'n';
+      let w = west ? b0.w - dx : b0.w + dx;
+      let h = north ? b0.h - dy : b0.h + dy;
+      w = clamp(w, 6, page.width);
+      h = clamp(h, 6, page.height);
+      if (west) w = Math.min(w, b0.x + b0.w);
+      else w = Math.min(w, page.width - b0.x);
+      if (north) h = Math.min(h, b0.y + b0.h);
+      else h = Math.min(h, page.height - b0.y);
+      const g = sanitizeGeometry({ x: west ? b0.x + b0.w - w : b0.x, y: north ? b0.y + b0.h - h : b0.y, w, h }, page.width, page.height, 6);
+      if (!g) return;
+      box.box.x = g.x;
+      box.box.y = g.y;
+      box.box.w = g.w;
+      box.box.h = g.h;
+    }
+    box.geometry = box.box;
+    if (!moved) moved = true;
+    applyEl();
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    if (!moved) return;
+    if (!sanitizeGeometry(box.box, page.width, page.height, 6)) {
+      box.box.x = b0.x;
+      box.box.y = b0.y;
+      box.box.w = b0.w;
+      box.box.h = b0.h;
+      renderOverlays(page);
+      toast('ตำแหน่ง Cleaning Box ไม่ถูกต้อง ยกเลิกการเปลี่ยนแปลง', true);
+      return;
+    }
+    finishCleanBoxGeometry(page, box, mode === 'move' ? 'move' : 'resize');
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
+function startPolyDrag(e, page, box, vertexEl, index) {
+  if (e.button !== undefined && e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const rect = els.overlay.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const pts = cleanBoxPoly(box).map(([x, y]) => [x, y]);
+  const pointerId = e.pointerId;
+  let changed = false;
+  const svg = els.overlay.querySelector('.clean-poly-svg polygon');
+  const refresh = () => {
+    vertexEl.style.left = (((pts[index][0] - box.box.x) / Math.max(1, box.box.w)) * 100) + '%';
+    vertexEl.style.top = (((pts[index][1] - box.box.y) / Math.max(1, box.box.h)) * 100) + '%';
+    if (svg) svg.setAttribute('points', pts.map(([x, y]) => `${x},${y}`).join(' '));
+  };
+  const onMove = (ev) => {
+    if (pointerId !== undefined && ev.pointerId !== undefined && ev.pointerId !== pointerId) return;
+    const px = (ev.clientX - rect.left) / rect.width * page.width;
+    const py = (ev.clientY - rect.top) / rect.height * page.height;
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+    pts[index] = [clamp(px, 0, page.width), clamp(py, 0, page.height)];
+    changed = true;
+    refresh();
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    if (!changed) return;
+    commitEditedPolygon(page, box, pts, 'แก้ Polygon ของ Cleaning Box แล้ว — กด "คลีนกล่องนี้" เพื่อคลีนใหม่');
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
+// Validates an edited polygon and, only when safe, saves it as the box polygon
+// (absolute page coordinates, shapeFrac dropped, result marked pending Apply).
+// On rejection the previous valid polygon is kept and the reason is shown.
+function commitEditedPolygon(page, box, pts, message) {
+  if (!page || !box) return false;
+  const v = validateEditedPolygon(pts, page);
+  if (!v.ok) {
+    renderOverlays(page);
+    toast('Polygon ไม่ถูกต้อง: ' + v.reason + ' — คงรูป Polygon เดิมไว้', true);
+    return false;
+  }
+  updateCleaningBox(page, box.id, {
+    polygon: v.polygon,
+    shapeFrac: null,
+    resetResult: true,
+    reverted: false,
+    pendingApply: true,
+    status: CLEAN_STATUS.PENDING,
+    reasons: ['needs-apply'],
+  });
+  page._cleaningLayerKey = null;
+  page.cleaningLayer = null;
+  commitCleanChange(page, message);
+  return true;
+}
+
+function addSelectedPolyVertex(page = currentPage(), atPoint = null) {
+  const b = selectedCleanBox(page);
+  if (!page || !b) {
+    toast('เลือก Cleaning Box ก่อนเพิ่มจุด Polygon', true);
+    return false;
+  }
+  if (b.kind === 'manual') {
+    toast('Cleaning Box ชนิดคลีนเองใช้กรอบสี่เหลี่ยม', true);
+    return false;
+  }
+  if (!state.polyEdit) {
+    toast('กด "แก้ Polygon" ก่อนเพิ่มจุด', true);
+    return false;
+  }
+  const pts = cleanBoxPoly(b).map(([x, y]) => [x, y]);
+  let edgeIndex = 0;
+  let insertAt = null;
+  if (atPoint) {
+    // Nearest point on the nearest polygon edge.
+    let best = Infinity;
+    let bi = -1;
+    let bp = null;
+    for (let i = 0; i < pts.length; i++) {
+      const [x1, y1] = pts[i];
+      const [x2, y2] = pts[(i + 1) % pts.length];
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const len2 = dx * dx + dy * dy || 1;
+      const t = clamp(((atPoint[0] - x1) * dx + (atPoint[1] - y1) * dy) / len2, 0, 1);
+      const px = x1 + t * dx;
+      const py = y1 + t * dy;
+      const d = Math.hypot(atPoint[0] - px, atPoint[1] - py);
+      if (d < best) { best = d; bi = i; bp = [px, py]; }
+    }
+    if (bi < 0 || best > 28) {
+      toast('คลิกใกล้ขอบ Polygon เพื่อเพิ่มจุด', true);
+      return false;
+    }
+    edgeIndex = bi;
+    insertAt = bp;
+  } else {
+    // Button: midpoint of the longest edge.
+    let longest = -1;
+    for (let i = 0; i < pts.length; i++) {
+      const [x1, y1] = pts[i];
+      const [x2, y2] = pts[(i + 1) % pts.length];
+      const d = Math.hypot(x2 - x1, y2 - y1);
+      if (d > longest) { longest = d; edgeIndex = i; }
+    }
+    const [x1, y1] = pts[edgeIndex];
+    const [x2, y2] = pts[(edgeIndex + 1) % pts.length];
+    insertAt = [(x1 + x2) / 2, (y1 + y2) / 2];
+  }
+  if (!insertAt || !Number.isFinite(insertAt[0]) || !Number.isFinite(insertAt[1])) {
+    toast('เพิ่มจุดไม่สำเร็จ: ตำแหน่งไม่ถูกต้อง', true);
+    return false;
+  }
+  const next = pts.slice();
+  next.splice(edgeIndex + 1, 0, [insertAt[0], insertAt[1]]);
+  state.selectedVertex = edgeIndex + 1;
+  return commitEditedPolygon(page, b, next, 'เพิ่มจุดบน Polygon แล้ว — กด "คลีนกล่องนี้" เพื่อคลีนใหม่');
+}
+
+function removeSelectedPolyVertex(page = currentPage()) {
+  const b = selectedCleanBox(page);
+  if (!page || !b) {
+    toast('เลือก Cleaning Box ก่อนลบจุด Polygon', true);
+    return false;
+  }
+  if (!state.polyEdit) {
+    toast('กด "แก้ Polygon" ก่อนลบจุด', true);
+    return false;
+  }
+  const idx = state.selectedVertex;
+  if (idx === null || idx === undefined) {
+    toast('คลิกเลือกจุดบน Polygon ที่ต้องการลบก่อน', true);
+    return false;
+  }
+  const pts = cleanBoxPoly(b).map(([x, y]) => [x, y]);
+  if (idx < 0 || idx >= pts.length) {
+    toast('ไม่พบจุดที่เลือก', true);
+    return false;
+  }
+  if (pts.length <= 3) {
+    toast('Polygon ต้องมีอย่างน้อย 3 จุด — ลบจุดนี้ไม่ได้', true);
+    return false;
+  }
+  const next = pts.filter((_, i) => i !== idx);
+  if (commitEditedPolygon(page, b, next, 'ลบจุดบน Polygon แล้ว — กด "คลีนกล่องนี้" เพื่อคลีนใหม่')) {
+    state.selectedVertex = null;
+    renderOverlays(page);
+    return true;
+  }
+  return false;
+}
+
+function applySelectedCleanBox(page = currentPage(), id = state.selectedCleanId) {
+  if (!page) return false;
+  ensurePageModel(page);
+  const b = (page.cleaningBoxes || []).find((x) => x && x.id === id);
+  if (!b) return false;
+  const g = sanitizeGeometry(b.box, page.width, page.height, 6);
+  if (!g) {
+    toast('Cleaning Box มีตำแหน่งหรือขนาดไม่ถูกต้อง', true);
+    return false;
+  }
+  boxAssign(b, g);
+  // Atomic-ish apply: keep the previous geometry/result so a failed apply can
+  // restore it instead of losing the user's earlier result.
+  const backup = {
+    box: { ...b.box }, polygon: Array.isArray(b.polygon) ? b.polygon.map((p) => [...p]) : null,
+    shapeFrac: Array.isArray(b.shapeFrac) ? b.shapeFrac.map((p) => [...p]) : null,
+    result: b.result ? { ...b.result } : null,
+    status: b.status, reasons: (b.reasons || []).slice(),
+    reverted: Boolean(b.reverted), pendingApply: Boolean(b.pendingApply),
+  };
+  updateCleaningBox(page, b.id, { reverted: false, pendingApply: false, resetResult: true, status: CLEAN_STATUS.PENDING, reasons: [] });
+  syncManualCleanBox(page, b);
+  page._cleaningLayerKey = null;
+  page.cleaningLayer = null;
+  drawBase(page);
+  const fresh = (page.cleaningBoxes || []).find((x) => x && x.id === id) || b;
+  if (fresh.status === CLEAN_STATUS.APPLIED) {
+    commitHistory(page);
+    renderOverlays(page);
+    updateCleanBoxPanel(page);
+    renderCleanPanel();
+    syncEditorMeta(page);
+    toggleButtons();
+    updateUndoButtons();
+    toast('คลีน Cleaning Box นี้แล้ว');
+    return true;
+  }
+  const failedReason = fresh.reasons && fresh.reasons.length ? fresh.reasons.join(', ') : fresh.status;
+  // Roll back to the previous result so a failed apply keeps the old cleaning.
+  if (backup.result || backup.polygon || backup.shapeFrac) {
+    boxAssign(b, backup.box);
+    b.polygon = backup.polygon ? backup.polygon.map((p) => [...p]) : null;
+    b.shapeFrac = backup.shapeFrac ? backup.shapeFrac.map((p) => [...p]) : null;
+    b.result = backup.result;
+    b.status = backup.status;
+    b.reasons = backup.reasons;
+    b.reverted = backup.reverted;
+    b.pendingApply = backup.pendingApply;
+    b._spec = null;
+    syncManualCleanBox(page, b);
+    page._cleaningLayerKey = null;
+    page.cleaningLayer = null;
+    drawBase(page);
+  }
+  commitHistory(page);
+  renderOverlays(page);
+  updateCleanBoxPanel(page);
+  renderCleanPanel();
+  syncEditorMeta(page);
+  toggleButtons();
+  updateUndoButtons();
+  if (fresh.status === CLEAN_STATUS.BLOCKED || fresh.status === CLEAN_STATUS.ERROR) {
+    toast(`Safety Gate บล็อก Cleaning Box นี้ (${failedReason})${backup.result ? ' — คงผลคลีนเดิมไว้' : ''}`, true);
+    return false;
+  }
+  toast(`ไม่พบการเปลี่ยนแปลงพิกเซล — ยังไม่ถือว่าคลีนแล้ว${backup.result ? ' (คงผลคลีนเดิมไว้)' : ''}`, true);
+  return false;
+}
+
+function boxAssign(b, g) {
+  b.box.x = g.x;
+  b.box.y = g.y;
+  b.box.w = g.w;
+  b.box.h = g.h;
+  b.geometry = b.box;
+}
+
+function revertSelectedCleanBox(page = currentPage(), id = state.selectedCleanId) {
+  if (!page) return false;
+  ensurePageModel(page);
+  const b = (page.cleaningBoxes || []).find((x) => x && x.id === id);
+  if (!b) return false;
+  updateCleaningBox(page, b.id, { reverted: true, pendingApply: false, resetResult: true, status: CLEAN_STATUS.PENDING, reasons: ['reverted'] });
+  page._cleaningLayerKey = null;
+  page.cleaningLayer = null;
+  commitCleanChange(page, 'คืนค่า Cleaning Box นี้แล้ว (Cleaning Box อื่นและข้อความไม่เปลี่ยน)');
+  return true;
+}
+
+function deleteSelectedCleanBox(page = currentPage(), id = state.selectedCleanId) {
+  if (!page) return false;
+  ensurePageModel(page);
+  const b = (page.cleaningBoxes || []).find((x) => x && x.id === id);
+  if (!b) return false;
+  deleteCleaningBox(page, b.id);
+  if (state.selectedCleanId === b.id) {
+    state.selectedCleanId = null;
+    state.polyEdit = false;
+  }
+  page._cleaningLayerKey = null;
+  page.cleaningLayer = null;
+  commitCleanChange(page, 'ลบ Cleaning Box แล้ว (ข้อความไม่ถูกลบ)');
+  return true;
+}
+
+function togglePolyEdit(page = currentPage()) {
+  const b = selectedCleanBox(page);
+  if (!b) {
+    toast('เลือก Cleaning Box ก่อนแก้ Polygon', true);
+    return;
+  }
+  if (b.kind === 'manual') {
+    toast('Cleaning Box ชนิดคลีนเองใช้กรอบสี่เหลี่ยม — ลากจุดมุมเพื่อปรับขนาดแทน', true);
+    return;
+  }
+  state.polyEdit = !state.polyEdit;
+  state.selectedVertex = null;
+  renderOverlays(page);
+  updateCleanBoxPanel(page);
+  toast(state.polyEdit ? 'ลากจุดมุมเพื่อย้าย · คลิกขอบเพื่อเพิ่มจุด · คลิกจุดแล้วกด "ลบจุดที่เลือก"' : 'ออกจากโหมดแก้ Polygon แล้ว');
+}
+
+function resetSelectedCleanPoly(page = currentPage(), id = state.selectedCleanId) {
+  const b = (page && page.cleaningBoxes || []).find((x) => x && x.id === id);
+  if (!page || !b) return;
+  updateCleaningBox(page, b.id, { polygon: null, shapeFrac: null, resetResult: true, reverted: false, pendingApply: true, status: CLEAN_STATUS.PENDING, reasons: ['needs-apply'] });
+  state.polyEdit = false;
+  page._cleaningLayerKey = null;
+  page.cleaningLayer = null;
+  commitCleanChange(page, 'รีเซ็ต Polygon ของ Cleaning Box เป็นสี่เหลี่ยมแล้ว');
+}
+
+// Preview one Cleaning Box without touching the persistent layer or its result.
+function renderCleanPreview(page = currentPage()) {
+  const b = selectedCleanBox(page);
+  const cv = els.cleanPreviewCanvas;
+  if (!page || !b || !cv) {
+    toast('เลือก Cleaning Box ก่อนดูตัวอย่าง', true);
+    return false;
+  }
+  const base = artSource(page);
+  const orig = getSrcCanvas(page);
+  const tmp = document.createElement('canvas');
+  tmp.width = page.width;
+  tmp.height = page.height;
+  const tctx = tmp.getContext('2d', { willReadFrequently: true });
+  tctx.drawImage(base, 0, 0);
+  const spec = cleaningSpecFor(b);
+  const temp = { ...spec, box: { ...b.box }, _patch: null, _cleanSafety: null, _cleanSafetyKey: '', _specOwner: 'preview', id: 'preview:' + b.id };
+  const safetyPage = { id: page.id, width: page.width, height: page.height, regions: [temp], cleans: [] };
+  try { cleanRegion(tctx, temp, orig, safetyPage); } catch {}
+  const pad = Math.max(8, Math.round(Math.min(b.box.w, b.box.h) * 0.15));
+  const x0 = clamp(Math.floor(b.box.x - pad), 0, page.width - 1);
+  const y0 = clamp(Math.floor(b.box.y - pad), 0, page.height - 1);
+  const x1 = clamp(Math.ceil(b.box.x + b.box.w + pad), 1, page.width);
+  const y1 = clamp(Math.ceil(b.box.y + b.box.h + pad), 1, page.height);
+  const cw = Math.max(1, x1 - x0);
+  const ch = Math.max(1, y1 - y0);
+  const scale = Math.min(1, 260 / (cw * 2), 200 / ch);
+  cv.width = Math.max(2, Math.round(cw * 2 * scale));
+  cv.height = Math.max(1, Math.round(ch * scale));
+  const c = cv.getContext('2d');
+  const halfW = cv.width / 2;
+  c.drawImage(base, x0, y0, cw, ch, 0, 0, halfW, cv.height);
+  c.drawImage(tmp, x0, y0, cw, ch, halfW, 0, halfW, cv.height);
+  c.fillStyle = '#7c3aed';
+  c.fillRect(halfW - 1, 0, 2, cv.height);
+  if (els.cleanPreviewWrap) els.cleanPreviewWrap.hidden = false;
+  const safety = temp._cleanSafety;
+  if (safety && safety.status && safety.status !== 'verified') {
+    toast(`ตัวอย่าง: Safety Gate บล็อก Cleaning Box นี้ (${(safety.reasons || []).join(', ')})`, true);
+  } else {
+    toast('ตัวอย่างก่อน/หลังของ Cleaning Box นี้ (ยังไม่บันทึก)');
+  }
+  return true;
+}
+
 function renderOverlays(page) {
+  if (!els.overlay) return;
   els.overlay.innerHTML = '';
+  els.overlay.classList.toggle('mode-clean', state.editorMode === 'clean');
+  els.overlay.classList.toggle('cleaning', state.editorMode === 'clean');
   if (state.showOriginal) return;
   for (const r of page.regions) {
     if (!r.visible) continue;
     els.overlay.append(buildBubble(page, r));
   }
   applyOverlayFonts(page);
-  // Manual clean boxes: shown only while the clean tool is on, so the user
-  // sees what was cleaned and can remove a box.
-  if (state.cleanMode && Array.isArray(page.cleans)) {
-    for (const c of page.cleans) {
-      const box = document.createElement('div');
-      box.className = 'clean-box';
-      box.style.left = (c.box.x / page.width * 100) + '%';
-      box.style.top = (c.box.y / page.height * 100) + '%';
-      box.style.width = (c.box.w / page.width * 100) + '%';
-      box.style.height = (c.box.h / page.height * 100) + '%';
-      const del = document.createElement('button');
-      del.type = 'button';
-      del.className = 'clean-del';
-      del.textContent = '×';
-      del.title = 'ลบกรอบคลีนนี้ (คืนรูปเดิม)';
-      del.addEventListener('click', (e) => {
-        e.stopPropagation();
-        page.cleans = page.cleans.filter((x) => x.id !== c.id);
-        commitHistory(page);
-        drawBase(page);
-        renderOverlays(page);
-        syncEditorMeta(page);
-        toggleButtons();
-      });
-      box.append(del);
-      els.overlay.append(box);
-    }
+  // Cleaning boxes are shown and editable only in Cleaning Mode, so the
+  // Typesetting Mode can never change them by accident.
+  if (state.editorMode !== 'clean') {
+    updateCleanBoxPanel(page);
+    return;
   }
+  ensurePageModel(page);
+  const boxes = (page.cleaningBoxes || []).filter((b) => b && b.box
+    && !(b.kind === 'region' && b.settings && b.settings.place === 'none'));
+  const selBox = boxes.find((b) => b.id === state.selectedCleanId) || null;
+  const polyPts = selBox && state.polyEdit ? cleanBoxPoly(selBox) : null;
+  if (selBox && polyPts) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('class', 'clean-poly-svg');
+    svg.setAttribute('viewBox', `0 0 ${page.width} ${page.height}`);
+    svg.setAttribute('preserveAspectRatio', 'none');
+    const poly = document.createElementNS(NS, 'polygon');
+    poly.setAttribute('points', polyPts.map(([x, y]) => `${x},${y}`).join(' '));
+    svg.append(poly);
+    // Click near the polygon edge adds a new vertex at the nearest edge point.
+    svg.addEventListener('pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = els.overlay.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const px = (e.clientX - rect.left) / rect.width * page.width;
+      const py = (e.clientY - rect.top) / rect.height * page.height;
+      addSelectedPolyVertex(page, [px, py]);
+    });
+    els.overlay.append(svg);
+  }
+  for (const b of boxes) {
+    const el = document.createElement('div');
+    el.className = `clean-box status-${b.status || 'pending'}${b.id === state.selectedCleanId ? ' sel' : ''}${b.reverted ? ' reverted' : ''}`;
+    el.dataset.id = b.id;
+    el.dataset.status = b.status || 'pending';
+    el.style.left = (b.box.x / page.width * 100) + '%';
+    el.style.top = (b.box.y / page.height * 100) + '%';
+    el.style.width = (b.box.w / page.width * 100) + '%';
+    el.style.height = (b.box.h / page.height * 100) + '%';
+
+    const badge = document.createElement('span');
+    badge.className = 'clean-badge';
+    badge.textContent = `Cleaning Box — ${CLEAN_STATUS_LABEL[b.status] || b.status || 'pending'}${b.reverted ? ' (คืนค่าแล้ว)' : ''}`;
+    badge.title = Array.isArray(b.reasons) && b.reasons.length ? b.reasons.join(', ') : '';
+
+    const move = document.createElement('div');
+    move.className = 'clean-move';
+    move.textContent = '⠿ ย้าย';
+    move.title = 'ลากเพื่อย้าย Cleaning Box';
+    move.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      if (state.selectedCleanId !== b.id) selectCleanBox(b.id);
+      startCleanBoxDrag(e, page, b, el, 'move');
+    });
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'clean-del';
+    del.textContent = '×';
+    del.title = 'ลบ Cleaning Box นี้ (ไม่ลบข้อความ)';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      deleteSelectedCleanBox(page, b.id);
+    });
+
+    el.append(badge, move, del);
+    for (const c of ['nw', 'ne', 'sw', 'se']) {
+      const h = document.createElement('div');
+      h.className = 'clean-handle h-' + c;
+      h.title = 'ลากเพื่อปรับขนาด Cleaning Box';
+      h.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+        if (state.selectedCleanId !== b.id) selectCleanBox(b.id);
+        startCleanBoxDrag(e, page, b, el, 'resize-' + c);
+      });
+      el.append(h);
+    }
+    if (polyPts && b.id === state.selectedCleanId) {
+      polyPts.forEach(([px, py], i) => {
+        const v = document.createElement('div');
+        v.className = 'poly-vertex' + (state.selectedVertex === i ? ' sel' : '');
+        v.dataset.index = String(i);
+        // Vertex positions are relative to the Cleaning Box element.
+        v.style.left = (((px - b.box.x) / Math.max(1, b.box.w)) * 100) + '%';
+        v.style.top = (((py - b.box.y) / Math.max(1, b.box.h)) * 100) + '%';
+        v.title = 'ลากเพื่อย้ายจุด · คลิกเพื่อเลือกจุดนี้';
+        v.addEventListener('pointerdown', (e) => {
+          e.stopPropagation();
+          if (e.button !== undefined && e.button !== 0) return;
+          state.selectedVertex = i;
+          els.overlay.querySelectorAll('.poly-vertex').forEach((n) => n.classList.toggle('sel', n === v));
+          updateCleanBoxPanel(page);
+          startPolyDrag(e, page, b, v, i);
+        });
+        el.append(v);
+      });
+    }
+    el.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      // In polygon edit mode a click near a polygon edge adds a vertex there.
+      // The SVG edge layer sits behind the selected box, so the box handles it.
+      if (state.polyEdit && state.selectedCleanId === b.id && e.button === 0) {
+        const rect = els.overlay.getBoundingClientRect();
+        if (rect.width && rect.height) {
+          const px = (e.clientX - rect.left) / rect.width * page.width;
+          const py = (e.clientY - rect.top) / rect.height * page.height;
+          if (addSelectedPolyVertex(page, [px, py])) return;
+        }
+      }
+      if (state.selectedCleanId !== b.id) selectCleanBox(b.id);
+    });
+    els.overlay.append(el);
+  }
+  updateCleanBoxPanel(page);
 }
 
 function removeRegion(page, region) {
+  // Deleting a Text Box removes only the text region/TextBox. The linked
+  // CleaningBox and its result stay intact (Phase 5.0.18).
   page.regions = page.regions.filter((r) => r.id !== region.id);
+  page.textBoxes = (page.textBoxes || []).filter((t) => t && t.legacyRegionId !== region.id && t.id !== region.id);
   if (state.selectedId === region.id) state.selectedId = null;
   commitHistory(page);
   drawBase(page);
@@ -3403,6 +4838,8 @@ function selectBubble(id, focusText = false) {
   if (state.cleanMode) stopCleanMode();
   if (state.pickTextMode) stopPickTextMode();
   state.selectedId = id;
+  state.selectedCleanId = null;
+  state.polyEdit = false;
   lastSel = null;
   els.overlay.querySelectorAll('.bubble').forEach((b) => b.classList.toggle('sel', b.dataset.id === id));
   els.bubbleList.querySelectorAll('.bl-item').forEach((b) => b.classList.toggle('active', b.dataset.id === id));
@@ -3423,6 +4860,8 @@ function selectBubble(id, focusText = false) {
     els.styleOpacityVal.textContent = ov + '%';
   }
   updateBubbleTools(page);
+  const pickedEl = picked ? els.overlay.querySelector(`.bubble[data-id="${id}"]`) : null;
+  if (picked && pickedEl) applyFontSize(page, picked, pickedEl);
   // Show the bubble list tab when a bubble is picked from the page.
   if (state.activeTab !== 'boxes') setTab('boxes');
   if (!focusText) return;
@@ -3439,6 +4878,7 @@ function selectBubble(id, focusText = false) {
 
 function syncEditorMeta(page) {
   if (!page || page.id !== state.currentId) return;
+  if (!els.chapterTitle) return;
   const project = currentProject();
   const chapter = currentChapter();
   els.chapterTitle.textContent = [project?.name, chapter?.name].filter(Boolean).join(' › ') + ' · ' + page.name;
@@ -3456,9 +4896,8 @@ function syncEditorMeta(page) {
     const pidx = state.pages.indexOf(page);
     els.mergeNextBtn.disabled = busy || pidx < 0 || pidx >= state.pages.length - 1;
   }
-  const hasClean = (page.cleans || []).length > 0;
-  const canExport = !busy && (page.regions.some((r) => hasContent(r)) || hasClean);
-  const anyExportable = state.pages.some((p) => p.regions.some((r) => hasContent(r)) || (p.cleans || []).length > 0);
+  const canExport = !busy && pageHasOutput(page);
+  const anyExportable = state.pages.some(pageHasOutput);
   els.downloadPageBtn.disabled = !(canExport || anyExportable);
   els.exportPngBtn.disabled = !canExport;
   els.boxTabCount.textContent = String(page.regions.filter((r) => r.visible).length);
@@ -3473,6 +4912,7 @@ function statusShort(page) {
 }
 
 function renderBubbleList(page) {
+  if (!els.bubbleList) return;
   els.bubbleList.innerHTML = '';
   if (!page) return;
   const list = page.regions.filter((r) => r.visible);
@@ -3607,6 +5047,7 @@ function updateBubbleTools(page) {
   const r = selectedRegion(page);
   if (!r) {
     els.bubbleTools.hidden = true;
+    if (els.textOverflowWarn) els.textOverflowWarn.hidden = true;
     const ov = clamp(Number(state.style.opacity) || 0, 0, 100);
     els.styleOpacity.value = String(ov);
     els.styleOpacityVal.textContent = ov + '%';
@@ -3638,6 +5079,22 @@ function updateBubbleTools(page) {
   }
   els.bubbleImgBtn.textContent = r.image ? 'เปลี่ยนรูป' : '＋ ใส่รูปในกล่อง';
   els.bubbleImgClearBtn.hidden = !r.image;
+  // Font size and alignment show the stored value only; they never change it.
+  if (els.bubbleFontSize) {
+    const fsz = clamp(Number(r.fontSize) || state.style.fontSize || 14, 8, 36);
+    els.bubbleFontSize.value = String(fsz);
+    if (els.bubbleFontSizeVal) els.bubbleFontSizeVal.textContent = fsz + 'px';
+  }
+  if (els.bubbleAlign) {
+    els.bubbleAlign.value = r.align === 'left' || r.align === 'right' ? r.align : 'center';
+  }
+  if (els.bubbleWrap) els.bubbleWrap.value = wrapModeFor(r);
+  if (els.bubbleLineHeight) {
+    const lh = lineHeightFor(r);
+    els.bubbleLineHeight.value = String(lh);
+    if (els.bubbleLineHeightVal) els.bubbleLineHeightVal.textContent = String(Math.round(lh * 100) / 100);
+  }
+  if (els.bubbleAutoFit) els.bubbleAutoFit.checked = Boolean(r.autoFit);
 }
 
 function updateBubbleVisual(page, r) {
@@ -3651,11 +5108,12 @@ function updateBubbleVisual(page, r) {
 }
 
 function toggleButtons() {
+  if (!els.translateAllBtn) return;
   const pages = state.pages;
   const anyToTranslate = pages.some((p) => p.status === 'idle' || p.status === 'error');
   els.translateAllBtn.disabled = state.translatingAll || !pages.length || !anyToTranslate;
   els.translateAllLabel.textContent = state.translatingAll ? 'กำลังแปล...' : 'แปลทั้งตอน';
-  const hasOut = (p) => p.regions.some((r) => hasContent(r)) || (p.cleans || []).length > 0;
+  const hasOut = pageHasOutput;
   els.downloadAllBtn.disabled = state.translatingAll || !pages.some(hasOut);
   els.exportLongBtn.disabled = els.downloadAllBtn.disabled
     || !(currentChapter()?.pages || []).some(hasOut);
@@ -3922,6 +5380,8 @@ function renderEditor() {
   syncEditorMeta(page);
   renderBubbleList(page);
   renderCleanPanel();
+  updateModeButtons();
+  updateCleanBoxPanel(page);
   updateUndoButtons();
   applyZoom();
 }
@@ -3933,7 +5393,9 @@ function renderAll() {
 
 function selectPage(id, scroll = true) {
   const changed = state.currentId !== id;
-  stopCleanMode();
+  state.selectedCleanId = null;
+  state.polyEdit = false;
+  lastSel = null;
   state.currentId = id;
   state.showOriginal = false;
   state.selectedId = null;
@@ -4003,6 +5465,37 @@ function mergeNextPage(page) {
   }
   page.regions = [...page.regions, ...next.regions];
   page.cleans = [...(page.cleans || []), ...(next.cleans || [])];
+  // Phase 5.0.18: merge the separated cleaning/text boxes with the same shift.
+  ensurePageModel(page);
+  ensurePageModel(next);
+  const shiftCleanBox = (b, dx, dy) => {
+    const box = { x: b.box.x + dx, y: b.box.y + dy, w: b.box.w, h: b.box.h };
+    const nb = {
+      ...b,
+      geometry: box,
+      box,
+      polygon: Array.isArray(b.polygon) ? b.polygon.map(([x, y]) => [x + dx, y + dy]) : null,
+      shapeFrac: b.shapeFrac,
+      settings: { ...b.settings },
+      reasons: [],
+      result: null,
+      status: CLEAN_STATUS.PENDING,
+    };
+    delete nb._spec;
+    return nb;
+  };
+  page.cleaningBoxes = [
+    ...(page.cleaningBoxes || []).map((b) => shiftCleanBox(b, dx1, 0)),
+    ...(next.cleaningBoxes || []).map((b) => shiftCleanBox(b, dx2, page.height)),
+  ];
+  const shiftTextBox = (t, dx, dy) => {
+    const box = { x: t.box.x + dx, y: t.box.y + dy, w: t.box.w, h: t.box.h };
+    return { ...t, geometry: box, box, style: { ...t.style } };
+  };
+  page.textBoxes = [
+    ...(page.textBoxes || []).map((t) => shiftTextBox(t, dx1, 0)),
+    ...(next.textBoxes || []).map((t) => shiftTextBox(t, dx2, page.height)),
+  ];
   const hadContent = page.regions.length > 0 || page.cleans.length > 0;
   // Manual mask cleaning result follows the merged artwork too.
   if (page.imgClean || next.imgClean) {
@@ -4010,11 +5503,16 @@ function mergeNextPage(page) {
     cc.width = W;
     cc.height = H;
     const cctx = cc.getContext('2d');
-    cctx.drawImage(artSource(page), dx1, 0);
-    cctx.drawImage(artSource(next), dx2, page.height);
+    cctx.drawImage(page.imgClean || page.img, dx1, 0);
+    cctx.drawImage(next.imgClean || next.img, dx2, page.height);
     page.imgClean = cc;
     page.cleanHistory = [];
+    page._imgCleanRev = (page._imgCleanRev || 0) + 1;
   }
+  page._cleaningLayerKey = null;
+  page.cleaningLayer = null;
+  page._lastCleanSnapKey = null;
+  page._lastTextKey = null;
   page.img = cv;
   page.width = W;
   page.height = H;
@@ -4072,10 +5570,17 @@ async function loadFiles(fileList) {
       height: img.naturalHeight,
       regions: [],
       cleans: [],
+      originalImage: img,
+      cleaningLayer: null,
+      cleaningBoxes: [],
+      textBoxes: [],
+      cleaningHistory: { undo: [], redo: [], limit: 25 },
+      textHistory: { undo: [], redo: [], limit: 40 },
       status: 'idle',
       error: null,
       progress: '',
     };
+    ensurePageModel(page);
     state.pages.push(page);
     commitHistory(page);
     if (!firstId) firstId = page.id;
@@ -4126,7 +5631,7 @@ async function translatePage(page) {
       try {
         res = await fetch('/api/translate', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...keyHeaders() },
           signal: ctrl.signal,
           body: JSON.stringify({
             image,
@@ -4167,6 +5672,14 @@ async function translatePage(page) {
       page.error = null;
     } else {
       page.regions = regions;
+      // New translation: rebuild cleaning/text boxes for the new regions while
+      // keeping manual cleaning boxes.
+      page.cleaningBoxes = (page.cleaningBoxes || []).filter((b) => b && b.kind !== 'region');
+      page.textBoxes = [];
+      ensurePageModel(page);
+      page._cleaningLayerKey = null;
+      page._lastCleanSnapKey = null;
+      page._lastTextKey = null;
       page.status = 'done';
       ok = true;
       commitHistory(page);
@@ -4208,6 +5721,9 @@ async function retranslateCurrent() {
     return;
   }
   page.regions = [];
+  page.cleaningBoxes = (page.cleaningBoxes || []).filter((b) => b && b.kind !== 'region');
+  page.textBoxes = [];
+  page._cleaningLayerKey = null;
   state.showOriginal = false;
   els.showOriginal.checked = false;
   renderEditor();
@@ -4259,20 +5775,35 @@ function triggerDownload(href, filename) {
   a.remove();
 }
 
-function downloadCurrent() {
+// Font Loading: wait for webfonts (Thai + CJK stacks) before any render/export.
+const FONT_FAMILIES_TO_LOAD = ['Noto Sans Thai', 'Noto Serif Thai', 'Mali', 'Kanit'];
+async function ensureFontsReady() {
+  try {
+    if (!document.fonts) return;
+    if (document.fonts.ready) await document.fonts.ready;
+    if (document.fonts.load) {
+      await Promise.all(FONT_FAMILIES_TO_LOAD.map((f) =>
+        Promise.resolve(document.fonts.load(`16px "${f}"`)).catch(() => null)));
+    }
+  } catch {}
+}
+
+async function downloadCurrent() {
   const page = currentPage();
   if (!page) return;
+  await ensureFontsReady();
   triggerDownload(exportPage(page), `${safeName(page.name)}-${state.lang}.png`);
 }
 
 // Export pages that have translated text or manual clean marks.
 function exportablePages() {
-  return state.pages.filter((p) => p.regions.some((r) => hasContent(r)) || (p.cleans || []).length > 0 || p.imgClean);
+  return state.pages.filter(pageHasOutput);
 }
 
 // The pages that the export button will write: the user's selection if any,
 // otherwise every exportable page.
 async function downloadAll() {
+  await ensureFontsReady();
   let pages = exportablePages();
   if (state.exportSel && state.exportSel.size) {
     // state.exportSel holds the ids of pages the user unchecked (excluded).
@@ -4329,6 +5860,9 @@ async function downloadAll() {
 function addManualBox() {
   const page = currentPage();
   if (!page || page.status === 'translating') return;
+  // A Text Box is created in Typesetting Mode and never creates a CleaningBox.
+  if (state.editorMode === 'clean') setEditorMode('text');
+  ensurePageModel(page);
   const w = Math.min(page.width * 0.34, page.width - 4);
   const h = Math.min(Math.max(page.height * 0.1, 40), page.height * 0.4);
   const region = {
@@ -4350,7 +5884,10 @@ function addManualBox() {
     align: 'center',
     font: 'sans',
     fontPick: '',
-    fontSize: null,
+    fontSize: clamp(Number(state.style.fontSize) || 14, 8, 36),
+    lineHeight: LINE_HEIGHT.DEFAULT,
+    wrapping: TEXT_WRAPPING.WORD,
+    autoFit: false,
     outlineColor: null,
     glowColor: null,
     glow: false,
@@ -4368,13 +5905,19 @@ function addManualBox() {
     _img: null,
     opacity: null,
   };
+  // Mark the new region as already migrated so the model creates only a
+  // TextBox for it (no automatic CleaningBox, no automatic cleaning).
+  if (!(page._migratedRegionIds instanceof Set)) page._migratedRegionIds = new Set();
+  page._migratedRegionIds.add(region.id);
   page.regions.push(region);
-  commitHistory(page);
+  syncTextBoxesFromRegions(page);
   drawBase(page);
   renderOverlays(page);
   syncEditorMeta(page);
   renderBubbleList(page);
   selectBubble(region.id, true);
+  commitHistory(page);
+  toggleButtons();
 }
 
 function setShowOriginal(value) {
@@ -4437,9 +5980,81 @@ function revertSelectedModelToDefault() {
    AI settings: API keys + model
    ========================================================= */
 
+function keyHeaders() {
+  const h = {};
+  if (state.tempApiKey) h['X-Gemini-Api-Key'] = state.tempApiKey;
+  return h;
+}
+
+function setTempKeyStatus(text, isError) {
+  if (!els.tempKeyStatus) return;
+  els.tempKeyStatus.textContent = text || '';
+  els.tempKeyStatus.style.color = isError ? 'var(--err)' : 'var(--ok)';
+}
+
+function saveTempKey() {
+  const key = String(els.tempKeyInput?.value || '').trim();
+  if (!key) { setTempKeyStatus('กรุณากรอก API Key', true); return; }
+  if (key.length < 8 || /\s/.test(key)) { setTempKeyStatus('คีย์ API ไม่ถูกต้อง', true); return; }
+  state.tempApiKey = key;
+  if (els.tempKeyInput) els.tempKeyInput.value = key;
+  setTempKeyStatus('บันทึกคีย์ชั่วคราวแล้ว (เก็บในหน่วยความจำเท่านั้น)', false);
+  refreshConfig();
+}
+
+function clearTempKey() {
+  state.tempApiKey = '';
+  if (els.tempKeyInput) { els.tempKeyInput.value = ''; els.tempKeyInput.type = 'password'; }
+  if (els.tempKeyShowBtn) els.tempKeyShowBtn.textContent = 'แสดง';
+  setTempKeyStatus('ล้างคีย์แล้ว', false);
+  refreshConfig();
+}
+
+function toggleTempKeyVisibility() {
+  if (!els.tempKeyInput) return;
+  if (els.tempKeyInput.type === 'password') {
+    els.tempKeyInput.type = 'text';
+    if (els.tempKeyShowBtn) els.tempKeyShowBtn.textContent = 'ซ่อน';
+  } else {
+    els.tempKeyInput.type = 'password';
+    if (els.tempKeyShowBtn) els.tempKeyShowBtn.textContent = 'แสดง';
+  }
+}
+
+async function testTempKeyConnection() {
+  const key = String(els.tempKeyInput?.value || '').trim() || state.tempApiKey;
+  if (!key) { setTempKeyStatus('กรุณากรอก API Key', true); return; }
+  setTempKeyStatus('กำลังทดสอบการเชื่อมต่อ...', false);
+  try {
+    const res = await fetch('/api/models', { headers: { 'X-Gemini-Api-Key': key } });
+    const data = await res.json().catch(() => null);
+    if (res.ok && Array.isArray(data?.models)) {
+      state.tempApiKey = key;
+      if (els.tempKeyInput) els.tempKeyInput.value = key;
+      state.models = data.models;
+      state.modelSource = data.source || state.modelSource;
+      renderModelOptions();
+      setTempKeyStatus(`เชื่อมต่อสำเร็จ · พบ ${data.models.length} โมเดล`, false);
+    } else {
+      setTempKeyStatus((data && data.error) || 'เชื่อมต่อไม่สำเร็จ', true);
+    }
+  } catch {
+    setTempKeyStatus('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้', true);
+  }
+}
+
+async function refreshAvailableModels() {
+  const key = String(els.tempKeyInput?.value || '').trim() || state.tempApiKey;
+  if (key && !state.tempApiKey) state.tempApiKey = key;
+  state.modelLoadError = false;
+  await loadModels();
+  const ok = Array.isArray(state.models) && state.models.length > 0;
+  setTempKeyStatus(ok ? `โหลดโมเดลสำเร็จ · ${state.models.length} โมเดล` : 'โหลดโมเดลไม่สำเร็จ', !ok);
+}
+
 async function refreshConfig() {
   try {
-    const res = await fetch('/api/config');
+    const res = await fetch('/api/config', { headers: keyHeaders() });
     if (res.ok) state.config = await res.json();
   } catch {}
   renderConfig();
@@ -4454,7 +6069,7 @@ function openSettings() {
 async function loadModels() {
   state.modelLoadError = false;
   try {
-    const res = await fetch('/api/models');
+    const res = await fetch('/api/models', { headers: keyHeaders() });
     if (!res.ok) throw new Error('โหลดรายการโมเดลไม่สำเร็จ');
     const data = await res.json();
     state.models = Array.isArray(data.models) ? data.models : [];
@@ -4587,7 +6202,7 @@ async function updateSettings(patch) {
   try {
     const res = await fetch('/api/settings', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...keyHeaders() },
       body: JSON.stringify(patch),
     });
     const data = await res.json().catch(() => null);
@@ -4612,7 +6227,7 @@ async function addKey() {
   try {
     const res = await fetch('/api/settings/keys', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...keyHeaders() },
       body: JSON.stringify({ label, key }),
     });
     const data = await res.json().catch(() => null);
@@ -4632,7 +6247,7 @@ async function addKey() {
 
 async function deleteKey(id) {
   try {
-    const res = await fetch(`/api/settings/keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const res = await fetch(`/api/settings/keys/${encodeURIComponent(id)}`, { method: 'DELETE', headers: keyHeaders() });
     const data = await res.json().catch(() => null);
     if (!res.ok) throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
     state.settings = data;
@@ -4768,6 +6383,13 @@ function bindEvents() {
     renderGlossary();
     toast('ล้างความจำของโปรเจกต์แล้ว');
   });
+
+  if (els.tempKeyShowBtn) els.tempKeyShowBtn.addEventListener('click', toggleTempKeyVisibility);
+  if (els.tempKeySaveBtn) els.tempKeySaveBtn.addEventListener('click', saveTempKey);
+  if (els.tempKeyClearBtn) els.tempKeyClearBtn.addEventListener('click', clearTempKey);
+  if (els.tempKeyTestBtn) els.tempKeyTestBtn.addEventListener('click', testTempKeyConnection);
+  if (els.tempKeyRefreshModelsBtn) els.tempKeyRefreshModelsBtn.addEventListener('click', refreshAvailableModels);
+  if (els.tempKeyInput) els.tempKeyInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveTempKey(); } });
 
   els.settingsBtn.addEventListener('click', openSettings);
   els.bannerSettingsBtn.addEventListener('click', openSettings);
@@ -4909,6 +6531,84 @@ function bindEvents() {
       r.fontPick = els.bubbleFont.value;
       applyOverlayFonts(page);
       drawBase(page);
+    });
+  }
+
+  // Per-Text-Box font size: the value the user sets is stored on the region and
+  // kept through cleaning edits, selection changes, zoom and export.
+  if (els.bubbleFontSize) {
+    els.bubbleFontSize.addEventListener('input', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      const size = clamp(Math.round(Number(els.bubbleFontSize.value) || 14), 8, 36);
+      r.fontSize = size;
+      if (els.bubbleFontSizeVal) els.bubbleFontSizeVal.textContent = size + 'px';
+      els.styleFont.value = String(size);
+      els.styleFontVal.textContent = size + 'px';
+      updateBubbleVisual(page, r);
+      drawBase(page);
+      scheduleHistory(page);
+    });
+  }
+  if (els.bubbleAlign) {
+    els.bubbleAlign.addEventListener('change', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      r.align = els.bubbleAlign.value === 'left' || els.bubbleAlign.value === 'right' ? els.bubbleAlign.value : 'center';
+      updateBubbleVisual(page, r);
+      drawBase(page);
+      scheduleHistory(page);
+    });
+  }
+
+  // Phase 5.0.20 — Text Wrapping, Line Height and Auto Fit. These change only
+  // the text layout; the cleaning layer is never recomputed.
+  const refreshTextLayout = (page, r) => {
+    updateBubbleVisual(page, r);
+    drawBase(page);
+    updateBubbleTools(page);
+    scheduleHistory(page);
+  };
+  if (els.bubbleWrap) {
+    els.bubbleWrap.addEventListener('change', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      r.wrapping = sanitizeWrapping(els.bubbleWrap.value);
+      refreshTextLayout(page, r);
+    });
+  }
+  if (els.bubbleLineHeight) {
+    els.bubbleLineHeight.addEventListener('input', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      r.lineHeight = sanitizeLineHeight(els.bubbleLineHeight.value);
+      if (els.bubbleLineHeightVal) els.bubbleLineHeightVal.textContent = String(Math.round(r.lineHeight * 100) / 100);
+      refreshTextLayout(page, r);
+    });
+  }
+  if (els.bubbleLineHeightReset) {
+    els.bubbleLineHeightReset.addEventListener('click', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      r.lineHeight = LINE_HEIGHT.DEFAULT;
+      if (els.bubbleLineHeight) els.bubbleLineHeight.value = String(LINE_HEIGHT.DEFAULT);
+      if (els.bubbleLineHeightVal) els.bubbleLineHeightVal.textContent = '1.3';
+      refreshTextLayout(page, r);
+    });
+  }
+  if (els.bubbleAutoFit) {
+    els.bubbleAutoFit.addEventListener('change', () => {
+      const page = currentPage();
+      const r = selectedRegion(page);
+      if (!r) return;
+      r.autoFit = Boolean(els.bubbleAutoFit.checked);
+      refreshTextLayout(page, r);
+      toast(r.autoFit ? 'Auto Fit: เปิด — ระบบจะหาขนาดตัวอักษรที่พอดีกล่อง' : 'Auto Fit: ปิด — ใช้ขนาดตัวอักษรที่ผู้ใช้กำหนด (ค่าเดิมยังอยู่)');
     });
   }
 
@@ -5445,11 +7145,24 @@ function cloneSnapshot(snap) {
 
 function commitHistory(page) {
   if (!page) return;
+  ensurePageModel(page);
+  // Legacy combined stack kept for compatibility (snapshotPage/restoreSnapshot).
   if (!Array.isArray(page._undo)) page._undo = [];
   if (!Array.isArray(page._redo)) page._redo = [];
   page._undo.push(snapshotPage(page));
   if (page._undo.length > 40) page._undo.shift();
   page._redo = [];
+  // Separated histories. Duplicate consecutive states are skipped.
+  const ts = snapshotTextState(page);
+  if (ts && ts.key !== page._lastTextKey) {
+    historyPush(page.textHistory, ts, 40);
+    page._lastTextKey = ts.key;
+  }
+  const cs = snapshotCleaningState(page);
+  if (cs && cs.key !== page._lastCleanSnapKey) {
+    historyPush(page.cleaningHistory, cs, 25);
+    page._lastCleanSnapKey = cs.key;
+  }
   updateUndoButtons();
 }
 
@@ -5467,43 +7180,104 @@ function restoreSnapshot(page, snap) {
 
 function updateUndoButtons() {
   const page = currentPage();
-  if (els.undoBtn) els.undoBtn.disabled = !(page && page._undo && page._undo.length > 1);
-  if (els.redoBtn) els.redoBtn.disabled = !(page && page._redo && page._redo.length > 0);
+  const textCan = Boolean(page && historyCanUndo(page.textHistory));
+  const textRedo = Boolean(page && historyCanRedo(page.textHistory));
+  const cleanCan = Boolean(page && historyCanUndo(page.cleaningHistory));
+  const cleanRedo = Boolean(page && historyCanRedo(page.cleaningHistory));
+  const onClean = state.activeTab === 'clean';
+  if (els.undoBtn) els.undoBtn.disabled = !(onClean ? cleanCan : textCan);
+  if (els.redoBtn) els.redoBtn.disabled = !(onClean ? cleanRedo : textRedo);
+  if (els.textUndoBtn) els.textUndoBtn.disabled = !textCan;
+  if (els.textRedoBtn) els.textRedoBtn.disabled = !textRedo;
+  if (els.cleanUndoBtn) els.cleanUndoBtn.disabled = !cleanCan;
+  if (els.cleanRedoBtn) els.cleanRedoBtn.disabled = !cleanRedo;
 }
 
 function afterHistory(page) {
   drawBase(page);
-  renderOverlays(page);
-  renderBubbleList(page);
-  syncEditorMeta(page);
+  if (els.overlay && els.bubbleList) {
+    renderOverlays(page);
+    renderBubbleList(page);
+    syncEditorMeta(page);
+    renderCleanPanel();
+    toggleButtons();
+  }
   updateUndoButtons();
-  renderCleanPanel();
-  toggleButtons();
 }
 
+// Text-only undo/redo: restores text content, style and text geometry only.
+function undoText(page = currentPage()) {
+  if (!page) return false;
+  ensurePageModel(page);
+  const target = historyUndo(page.textHistory, snapshotTextState(page));
+  if (!target) {
+    toast('ไม่มีรายการ Undo ข้อความ');
+    return false;
+  }
+  restoreTextState(page, target);
+  page._lastTextKey = null;
+  afterHistory(page);
+  return true;
+}
+
+function redoText(page = currentPage()) {
+  if (!page) return false;
+  ensurePageModel(page);
+  const target = historyRedo(page.textHistory, snapshotTextState(page));
+  if (!target) {
+    toast('ไม่มีรายการ Redo ข้อความ');
+    return false;
+  }
+  restoreTextState(page, target);
+  page._lastTextKey = null;
+  afterHistory(page);
+  return true;
+}
+
+// Cleaning-only undo/redo: restores CleaningBoxes, manual cleans, imgClean
+// reference and cleaning flags. Text is not touched.
+function undoCleaning(page = currentPage()) {
+  if (!page) return false;
+  ensurePageModel(page);
+  const target = historyUndo(page.cleaningHistory, snapshotCleaningState(page));
+  if (!target) {
+    toast('ไม่มีรายการ Undo คลีน');
+    return false;
+  }
+  restoreCleaningState(page, target);
+  page._lastCleanSnapKey = null;
+  afterHistory(page);
+  return true;
+}
+
+function redoCleaning(page = currentPage()) {
+  if (!page) return false;
+  ensurePageModel(page);
+  const target = historyRedo(page.cleaningHistory, snapshotCleaningState(page));
+  if (!target) {
+    toast('ไม่มีรายการ Redo คลีน');
+    return false;
+  }
+  restoreCleaningState(page, target);
+  page._lastCleanSnapKey = null;
+  afterHistory(page);
+  return true;
+}
+
+// Global Undo/Redo follow the active tab: cleaning tab -> cleaning history,
+// otherwise text history. The two histories never mix.
 function undoPage() {
   const page = currentPage();
-  if (!page || !page._undo || page._undo.length < 2) {
-    toast('ไม่มีรายการให้ Undo');
-    return;
-  }
-  if (!page._redo) page._redo = [];
-  page._redo.push(cloneSnapshot(snapshotPage(page)));
-  page._undo.pop();
-  restoreSnapshot(page, page._undo[page._undo.length - 1]);
-  afterHistory(page);
+  if (!page) return;
+  if (state.activeTab === 'clean') undoCleaning(page);
+  else undoText(page);
 }
 
 function redoPage() {
   const page = currentPage();
-  if (!page || !page._redo || !page._redo.length) {
-    toast('ไม่มีรายการให้ Redo');
-    return;
-  }
-  const snap = page._redo.pop();
-  page._undo.push(cloneSnapshot(snap));
-  restoreSnapshot(page, cloneSnapshot(snap));
-  afterHistory(page);
+  if (!page) return;
+  if (state.activeTab === 'clean') redoCleaning(page);
+  else redoText(page);
 }
 
 /* =========================================================
@@ -5524,7 +7298,9 @@ const CLEAN_MODE_LABELS = {
 // Manual Mask cleaning: erase the painted mask on the page artwork. The page
 // is processed in 512 px tiles with a 24 px margin, one tile at a time, so a
 // very tall webtoon page does not need one huge pixel buffer.
-async function applyMaskClean(page, maskCanvas, onProgress, isCancelled) {
+let maskPatchSeq = 0;
+
+async function applyMaskClean(page, maskCanvas, onProgress, isCancelled, opts = {}) {
   const W = page.width;
   const H = page.height;
   const base = page.imgClean || (() => {
@@ -5561,10 +7337,18 @@ async function applyMaskClean(page, maskCanvas, onProgress, isCancelled) {
     }
   }
   if (!count) return { ok: false, error: 'ยังไม่ได้ระบาย Mask บนภาพ' };
+  // Phase 5.0.14 (F-02): the painted mask is an explicit user selection with
+  // no bubble boundary. It must still be finite and bounded to the page
+  // (reject a mask that covers almost the whole page).
+  if (!Number.isFinite(count) || count > W * H * CLEAN_SAFETY.maxBoxPageRatio) {
+    return { ok: false, error: 'Mask ใหญ่เกินพื้นที่ที่ปลอดภัย (เกิน ' + Math.round(CLEAN_SAFETY.maxBoxPageRatio * 100) + '% ของหน้า)' };
+  }
 
-  // Strength controls how far the painted mask grows before repairing (0-5 px).
+  // Strength controls the smoothing of the repair only. Phase 5.0.11 (P0.4):
+  // the painted mask is no longer expanded, so the repair cannot creep past
+  // the area the user painted.
   const strength = clamp(Number(state.clean.strength) || 0, 0, 100);
-  const dil = Math.round(strength / 20);
+  const dil = 0;
   minX = Math.max(0, minX - dil);
   minY = Math.max(0, minY - dil);
   maxX = Math.min(W - 1, maxX + dil);
@@ -5658,13 +7442,155 @@ async function applyMaskClean(page, maskCanvas, onProgress, isCancelled) {
       await tick(0);
     }
   }
-  // Keep the previous artwork (the original page on the first apply) so the
-  // user can always restore the page before cleaning.
+  // Phase 5.0.20 — per-box ownership: when a CleaningBox owns this mask, only
+  // the masked pixels are stored as an immutable patch on that box. The shared
+  // page.imgClean / cleanHistory are NOT touched, so reverting or deleting this
+  // box cannot change any other box's result.
+  if (opts.ownerBoxId) {
+    const pw = maxX - minX + 1;
+    const ph = maxY - minY + 1;
+    if (pw < 1 || ph < 1) return { ok: false, error: 'ไม่พบพิกเซลที่ถูก Mask' };
+    const patchCanvas = document.createElement('canvas');
+    patchCanvas.width = pw;
+    patchCanvas.height = ph;
+    const pctx = patchCanvas.getContext('2d', { willReadFrequently: true });
+    const pimg = pctx.createImageData(pw, ph);
+    const pd = pimg.data;
+    const md = mctx.getImageData(minX, minY, pw, ph).data;
+    const od = octx.getImageData(minX, minY, pw, ph).data;
+    let copied = 0;
+    for (let i = 0; i < pw * ph; i++) {
+      if (md[i * 4 + 3] <= 128) continue;
+      const j = i * 4;
+      pd[j] = od[j];
+      pd[j + 1] = od[j + 1];
+      pd[j + 2] = od[j + 2];
+      pd[j + 3] = 255;
+      copied++;
+    }
+    if (!copied) return { ok: false, error: 'ไม่พบพิกเซลที่ถูก Mask' };
+    pctx.putImageData(pimg, 0, 0);
+    maskPatchSeq += 1;
+    const patch = {
+      id: 'maskpatch-' + maskPatchSeq,
+      owner: opts.ownerBoxId,
+      canvas: patchCanvas,
+      x: minX,
+      y: minY,
+      w: pw,
+      h: ph,
+      mode: state.clean.mode,
+      strength,
+      createdAt: Date.now(),
+    };
+    return { ok: true, patch };
+  }
+  // Legacy page-level Mask result (no CleaningBox owner): kept for backward
+  // compatibility. The Mask Editor opened from the Clean tab uses this path.
+  // Keep the previous cleaned image (or null on the first apply) so the user
+  // can restore step by step. Do not store the base canvas instead.
   if (!Array.isArray(page.cleanHistory)) page.cleanHistory = [];
-  page.cleanHistory.push(base);
-  if (page.cleanHistory.length > 3) page.cleanHistory.shift();
+  page.cleanHistory.push(page.imgClean || null);
   page.imgClean = out;
+  page._imgCleanRev = (page._imgCleanRev || 0) + 1;
+  page.cleaningLayer = null;
+  page._cleaningLayerKey = null;
   return { ok: true };
+}
+
+// Active (visible) CleaningBox whose result currently paints on the layer.
+function cleanBoxIsActive(b) {
+  if (!b || b.reverted || b.pendingApply) return false;
+  if (b.kind === 'region' && b.settings && b.settings.place === 'none') return false;
+  return Boolean(b.status === CLEAN_STATUS.APPLIED
+    || (b.result && (b.result.patch || b.result.kind === 'manual'))
+    || (b.kind === 'manual' && b.legacyCleanId));
+}
+
+// Apply a painted mask to ONE CleaningBox. The mask is clipped to the box
+// outline (never outside), an overlap fail-safe blocks boxes that overlap
+// another active box, and the previous result of this box stays untouched
+// until the new result is ready (atomic replace).
+async function applyMaskToBox(page, boxId, maskCanvas, onProgress, isCancelled) {
+  if (!page) return { ok: false, error: 'ไม่พบหน้า' };
+  ensurePageModel(page);
+  const b = (page.cleaningBoxes || []).find((x) => x && x.id === boxId);
+  if (!b) return { ok: false, error: 'ไม่พบ Cleaning Box' };
+  // Overlap fail-safe: a mask result may never change pixels of another active
+  // cleaning box. If boxes overlap, refuse and keep every result as it was.
+  const myPoly = cleanBoxPoly(b);
+  for (const o of page.cleaningBoxes || []) {
+    if (!o || o === b || !cleanBoxIsActive(o)) continue;
+    if (polygonsOverlap(myPoly, cleanBoxPoly(o))) {
+      return { ok: false, error: 'Cleaning Box ซ้อนกับ Cleaning Box อื่น จึงไม่คลีนเพื่อความปลอดภัย (Overlap Fail-Safe)' };
+    }
+  }
+  // Clip the painted mask to the selected box outline.
+  const clipped = document.createElement('canvas');
+  clipped.width = page.width;
+  clipped.height = page.height;
+  const cctx = clipped.getContext('2d');
+  cctx.drawImage(maskCanvas, 0, 0);
+  cctx.globalCompositeOperation = 'destination-in';
+  cctx.fillStyle = '#000';
+  cctx.beginPath();
+  myPoly.forEach(([x, y], i) => (i ? cctx.lineTo(x, y) : cctx.moveTo(x, y)));
+  cctx.closePath();
+  cctx.fill();
+  cctx.globalCompositeOperation = 'source-over';
+  const res = await applyMaskClean(page, clipped, onProgress, isCancelled, { ownerBoxId: b.id });
+  if (!res || !res.ok) return res || { ok: false, error: 'คลีนไม่สำเร็จ' };
+  // Atomic replace: only now does the box point at the new patch.
+  b.result = {
+    kind: 'mask',
+    verified: true,
+    owner: b.id,
+    mode: state.clean.mode,
+    strength: state.clean.strength,
+    patch: res.patch,
+  };
+  b.status = CLEAN_STATUS.APPLIED;
+  b.reverted = false;
+  b.pendingApply = false;
+  b.reasons = [];
+  b._spec = null;
+  b.updatedAt = Date.now();
+  page.cleaningLayer = null;
+  page._cleaningLayerKey = null;
+  return { ok: true, patch: res.patch };
+}
+
+// Validate a polygon edited by the user (drag / add / remove vertex).
+// Returns { ok: true, polygon } or { ok: false, reason }.
+function validateEditedPolygon(pts, page, box = null) {
+  const W = page?.width || 0;
+  const H = page?.height || 0;
+  const clean = sanitizePolygon(pts, W, H);
+  if (!clean) {
+    if (!Array.isArray(pts) || pts.length < 3) return { ok: false, reason: 'ต้องมีอย่างน้อย 3 จุด' };
+    for (const [x, y] of pts || []) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, reason: 'พิกัดไม่เป็นจำนวนจริง' };
+      if (x < 0 || x > W || y < 0 || y > H) return { ok: false, reason: 'พิกัดออกนอกภาพ' };
+    }
+    return { ok: false, reason: 'พื้นที่ Polygon เป็นศูนย์หรือรูปทรงใช้ไม่ได้' };
+  }
+  for (let i = 0; i < clean.length; i++) {
+    for (let j = i + 1; j < clean.length; j++) {
+      if (Math.hypot(clean[i][0] - clean[j][0], clean[i][1] - clean[j][1]) < 1.5) {
+        return { ok: false, reason: 'มีจุดซ้ำกัน (Duplicate Vertex)' };
+      }
+    }
+  }
+  if (polygonSelfIntersects(clean)) return { ok: false, reason: 'รูป Polygon ตัดกันเอง (Self-intersection)' };
+  const v = validateCleaningPolygon(clean, W, H);
+  if (!v || v.status === 'invalid') return { ok: false, reason: 'Polygon ไม่ผ่านการตรวจสอบความปลอดภัย' };
+  if (box) {
+    // Keep the polygon tied to its box bounds for the overlay handles.
+    const xs = clean.map((p) => p[0]);
+    const ys = clean.map((p) => p[1]);
+    void xs; void ys;
+  }
+  return { ok: true, polygon: clean };
 }
 
 // Redraw every page after the artwork changed (mask cleaning / restore).
@@ -5686,9 +7612,11 @@ function revertClean(page) {
     return;
   }
   const prev = page.cleanHistory.pop();
-  // When the history is empty again the artwork is back to the original
-  // page.img, so drop imgClean completely (status goes back to not-cleaned).
-  page.imgClean = page.cleanHistory.length ? (prev || null) : null;
+  // Restore the exact previous cleaned image. null means the original page.
+  page.imgClean = prev || null;
+  page._imgCleanRev = (page._imgCleanRev || 0) + 1;
+  page.cleaningLayer = null;
+  page._cleaningLayerKey = null;
   refreshAfterArt();
   drawBase(page);
   renderCleanPanel();
@@ -5743,7 +7671,8 @@ function renderCleanPanel() {
     const st = document.createElement('span');
     let cls = '';
     let label = 'รอแปล';
-    const cleaned = Boolean(p.imgClean || (p.cleans || []).length);
+    const cleaned = Boolean(p.imgClean || (p.cleans || []).length
+      || (p.cleaningBoxes || []).some((b) => b && b.status === CLEAN_STATUS.APPLIED));
     if (p.status === 'translating') { cls = 'busy'; label = p.progress || 'กำลังแปล...'; }
     else if (p.status === 'error') { cls = 'err'; label = 'ผิดพลาด'; }
     else if (p.status === 'done' || (p.regions || []).some((r) => hasContent(r))) { cls = cleaned ? 'cleaned' : 'done'; label = cleaned ? 'แปล+คลีนแล้ว' : 'แปลแล้ว'; }
@@ -5754,6 +7683,19 @@ function renderCleanPanel() {
     btn.addEventListener('click', () => selectPage(p.id));
     els.cleanPageList.append(btn);
   });
+  // Phase 5.0.11 (P0.7): show how many bubbles were not cleaned automatically
+  // because their boundary failed the safety check.
+  const blockedRegions = (page && page.regions ? page.regions : [])
+    .filter((r) => r.visible && r._cleanSafety && r._cleanSafety.status !== 'verified').length;
+  const blockedBoxes = (page && Array.isArray(page.cleaningBoxes) ? page.cleaningBoxes : [])
+    .filter((b) => b && (b.status === CLEAN_STATUS.BLOCKED || b.status === CLEAN_STATUS.ERROR)).length;
+  const blocked = Math.max(blockedRegions, blockedBoxes);
+  if (blocked > 0) {
+    const note = document.createElement('div');
+    note.className = 'bl-empty';
+    note.textContent = `มี ${blocked} รายการที่ระบบไม่คลีนอัตโนมัติ (ขอบเขตไม่ผ่านการตรวจสอบ) — ใช้กรอบคลีนหรือ Mask Editor แก้เอง`;
+    els.cleanPageList.append(note);
+  }
 }
 
 // Export page checklist (the unchecked pages go into state.exportSel).
@@ -5787,6 +7729,7 @@ function renderExportPageList() {
    ========================================================= */
 
 const maskEd = {
+  applyRunId: 0,
   pageId: null,
   tool: 'brush',
   size: 24,
@@ -5800,6 +7743,9 @@ const maskEd = {
   spaceDown: false,
   layer: null,
   cancelApply: false,
+  // Phase 5.0.19: when the Mask Editor was opened from a CleaningBox, the
+  // painted mask is clipped to that box and the result is reported on it.
+  targetCleanId: null,
   // Phase 3.1: track whether an Apply is running, so the close button can stay
   // enabled (to cancel) without tearing down the editor mid-run.
   applying: false,
@@ -5886,6 +7832,22 @@ function maskRender() {
   ctx.clearRect(0, 0, cv.width, cv.height);
   ctx.drawImage(artSource(page), 0, 0, cv.width, cv.height);
   if (maskEd.showMask) ctx.drawImage(maskEd.layer, 0, 0);
+  // Show which CleaningBox the painted mask is clipped to.
+  if (maskEd.targetCleanId) {
+    const tb = (page.cleaningBoxes || []).find((b) => b && b.id === maskEd.targetCleanId);
+    if (tb) {
+      ctx.save();
+      ctx.strokeStyle = '#7c3aed';
+      ctx.lineWidth = Math.max(2, Math.round(Math.min(cv.width, cv.height) * 0.004));
+      ctx.setLineDash([8, 6]);
+      const poly = cleanBoxPoly(tb);
+      ctx.beginPath();
+      poly.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      ctx.closePath();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
 }
 
 function maskPointFromEvent(e) {
@@ -5898,13 +7860,14 @@ function maskPointFromEvent(e) {
   };
 }
 
-function maskOpen() {
+function maskOpen(targetCleanId = null) {
   const page = currentPage();
   if (!page) return;
   if (page.status === 'translating') {
     toast('หน้านี้กำลังแปลอยู่ รอสักครู่', true);
     return;
   }
+  maskEd.targetCleanId = targetCleanId || null;
   maskEd.pageId = page.id;
   maskEd.tool = 'brush';
   maskEd.showMask = true;
@@ -5929,7 +7892,9 @@ function maskOpen() {
   maskToolUi();
   maskApplyZoom();
   maskRender();
-  setMaskInfo('ระบายสีแดงทับข้อความที่ต้องการลบ แล้วกด Apply Cleaning');
+  setMaskInfo(targetCleanId
+    ? 'ระบายเฉพาะในกรอบ Cleaning Box ที่เลือก — นอกกรอบจะไม่ถูกคลีน แล้วกด Apply Cleaning'
+    : 'ระบายสีแดงทับข้อความที่ต้องการลบ แล้วกด Apply Cleaning');
 }
 
 function maskClose() {
@@ -5942,6 +7907,7 @@ function maskClose() {
     return;
   }
   maskEd.cancelApply = true;
+  maskEd.applyRunId = (maskEd.applyRunId || 0) + 1;
   maskEd.drawing = null;
   maskEd.panStart = null;
   els.maskModal.hidden = true;
@@ -5950,6 +7916,7 @@ function maskClose() {
   maskEd.strokes = [];
   maskEd.redo = [];
   maskEd.closeRequested = false;
+  maskEd.targetCleanId = null;
 }
 
 /* =========================================================
@@ -6122,8 +8089,32 @@ function bindExtraEvents() {
   });
   if (els.recleanPageBtn) els.recleanPageBtn.addEventListener('click', recleanPage);
   if (els.revertCleanBtn) els.revertCleanBtn.addEventListener('click', () => revertClean(currentPage()));
-  if (els.openMaskBtn) els.openMaskBtn.addEventListener('click', maskOpen);
+  if (els.textUndoBtn) els.textUndoBtn.addEventListener('click', () => undoText(currentPage()));
+  if (els.textRedoBtn) els.textRedoBtn.addEventListener('click', () => redoText(currentPage()));
+  if (els.cleanUndoBtn) els.cleanUndoBtn.addEventListener('click', () => undoCleaning(currentPage()));
+  if (els.cleanRedoBtn) els.cleanRedoBtn.addEventListener('click', () => redoCleaning(currentPage()));
+  if (els.openMaskBtn) els.openMaskBtn.addEventListener('click', () => maskOpen());
   if (els.openCompareBtn) els.openCompareBtn.addEventListener('click', compareOpen);
+
+  // Phase 5.0.19 — independent editor modes + Cleaning Box panel.
+  if (els.modeCleanBtn) els.modeCleanBtn.addEventListener('click', () => setEditorMode('clean'));
+  if (els.modeTextBtn) els.modeTextBtn.addEventListener('click', () => setEditorMode('text'));
+  if (els.applySelectedCleanBtn) els.applySelectedCleanBtn.addEventListener('click', () => applySelectedCleanBox());
+  if (els.revertSelectedCleanBtn) els.revertSelectedCleanBtn.addEventListener('click', () => revertSelectedCleanBox());
+  if (els.deleteSelectedCleanBtn) els.deleteSelectedCleanBtn.addEventListener('click', () => deleteSelectedCleanBox());
+  if (els.editCleanPolyBtn) els.editCleanPolyBtn.addEventListener('click', () => togglePolyEdit());
+  if (els.resetCleanPolyBtn) els.resetCleanPolyBtn.addEventListener('click', () => resetSelectedCleanPoly());
+  if (els.addCleanVertexBtn) els.addCleanVertexBtn.addEventListener('click', () => addSelectedPolyVertex());
+  if (els.removeCleanVertexBtn) els.removeCleanVertexBtn.addEventListener('click', () => removeSelectedPolyVertex());
+  if (els.previewSelectedCleanBtn) els.previewSelectedCleanBtn.addEventListener('click', () => renderCleanPreview());
+  if (els.editCleanMaskBtn) els.editCleanMaskBtn.addEventListener('click', () => {
+    const b = selectedCleanBox(currentPage());
+    if (!b) {
+      toast('เลือก Cleaning Box ก่อนแก้ Mask', true);
+      return;
+    }
+    maskOpen(b.id);
+  });
 
   if (els.exportTextChk) els.exportTextChk.addEventListener('change', () => { state.exportText = els.exportTextChk.checked; });
 
@@ -6240,21 +8231,37 @@ function bindExtraEvents() {
       maskEd.applying = true;
       maskEd.closeRequested = false;
       maskEd.cancelApply = false;
+      maskEd.applyRunId = (maskEd.applyRunId || 0) + 1;
+      const runId = maskEd.applyRunId;
+      const pageId = page.id;
       els.maskApplyBtn.disabled = true;
       // Keep the close button enabled so the user can cancel by clicking it.
       els.maskCloseBtn.disabled = false;
       setMaskInfo('กำลังคลีนตาม Mask... 0%');
-      const res = await applyMaskClean(page, maskEd.layer, (frac) => {
+      const targetId = maskEd.targetCleanId;
+      const onProgress = (frac) => {
         // Stop updating the UI once the user has asked to cancel.
         if (maskEd.cancelApply) return;
         const pct = Math.round(frac * 100);
         els.maskApplyBtn.textContent = `กำลังคลีน ${pct}%`;
         setMaskInfo(`กำลังคลีนตาม Mask... ${pct}% · กดปิดเพื่อยกเลิกได้`);
-      }, () => maskEd.cancelApply);
+      };
+      // Cancel / page switch race: stop the run when the editor closed, the
+      // user cancelled, or the active page changed while the run was working.
+      const isCancelled = () => maskEd.cancelApply || maskEd.applyRunId !== runId || state.currentId !== pageId;
+      const res = targetId
+        ? await applyMaskToBox(page, targetId, maskEd.layer, onProgress, isCancelled)
+        : await applyMaskClean(page, maskEd.layer, onProgress, isCancelled);
       maskEd.applying = false;
       els.maskApplyBtn.disabled = false;
       els.maskCloseBtn.disabled = false;
       els.maskApplyBtn.textContent = 'Apply Cleaning';
+      const stale = maskEd.applyRunId !== runId || state.currentId !== pageId;
+      if (stale) {
+        // Editor was closed or page changed during the run: never touch state.
+        if (maskEd.closeRequested) { maskEd.closeRequested = false; maskClose(); }
+        return;
+      }
       if (!res?.ok) {
         if (res?.cancelled) {
           setMaskInfo('ยกเลิกการคลีนแล้ว');
@@ -6276,8 +8283,28 @@ function bindExtraEvents() {
       maskReplay();
       maskRender();
       maskToolUi();
-      refreshAfterArt();
-      drawBase(page);
+      if (targetId) {
+        // Per-box result: redraw and record cleaning history (text untouched).
+        page._cleaningLayerKey = null;
+        page.cleaningLayer = null;
+        drawBase(page);
+        refreshAfterArt();
+        drawBase(page);
+        commitHistory(page);
+        renderOverlays(page);
+        updateCleanBoxPanel(page);
+        renderCleanPanel();
+        syncEditorMeta(page);
+        toggleButtons();
+        updateUndoButtons();
+      } else {
+        // Phase 5.0.21 — Legacy page-level mask: record the cleaning history
+        // snapshot too, so a later box revert followed by Undo/Redo keeps the
+        // legacy mask result instead of silently dropping it.
+        commitHistory(page);
+        refreshAfterArt();
+        drawBase(page);
+      }
       setMaskInfo('คลีนตาม Mask แล้ว · ระบายทับต่อได้เลย หรือกดปิด');
       toast('คลีนข้อความตาม Mask แล้ว');
     });
@@ -6352,6 +8379,32 @@ function compareClose() {
   els.compareCanvas.height = 0;
 }
 
+// Debug hook for the browser E2E tests. State is read-only for assertions;
+// addFixtureRegions() only seeds fixture data (same shape as AI translation
+// output) and then runs the normal render pipeline.
+if (typeof window !== 'undefined') {
+  window.__mts = {
+    state,
+    setTempApiKey(key) { state.tempApiKey = String(key || ''); },
+    clearTempApiKey() { state.tempApiKey = ''; },
+    getTempApiKey() { return state.tempApiKey; },
+    currentPage: () => currentPage(),
+    model: { CLEAN_STATUS },
+    splitGraphemes(text) { return splitGraphemes(String(text ?? '')); },
+    addFixtureRegions(regions) {
+      const page = currentPage();
+      if (!page || !Array.isArray(regions)) return false;
+      ensurePageModel(page);
+      page.regions.push(...regions);
+      page._cleaningLayerKey = null;
+      page.cleaningLayer = null;
+      renderEditor();
+      commitHistory(page);
+      return true;
+    },
+  };
+}
+
 async function init() {
   bindEvents();
   bindExtraEvents();
@@ -6369,6 +8422,15 @@ async function init() {
   renderHome();
   renderRoute();
   renderAll();
+  // Re-check text overflow after webfonts finish loading.
+  try {
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => { try { applyOverlayFonts(currentPage()); } catch {} });
+    }
+    if (document.fonts && document.fonts.addEventListener) {
+      document.fonts.addEventListener('loadingdone', () => { try { applyOverlayFonts(currentPage()); } catch {} });
+    }
+  } catch {}
 }
 
 init();
