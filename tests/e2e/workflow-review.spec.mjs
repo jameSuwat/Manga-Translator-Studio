@@ -1,0 +1,609 @@
+import { test, expect } from '@playwright/test';
+import { PNG } from 'pngjs';
+import JSZip from 'jszip';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { boot, collectErrors, FIXTURES, SYNTH, addTextBox, comparePixels, dragLocator } from './helpers.mjs';
+
+import { fixture } from '../helpers/boundary-fixture.mjs';
+import { glyphFixture } from '../helpers/glyph-fixture.mjs';
+import { burstFixture } from '../helpers/burst-fixture.mjs';
+
+for (const gap of [3,12]) test('Burst bubble UI and PNG, aperture '+gap,async({page})=>{
+  const f=burstFixture({gap,uneven:true,tail:true});
+  const {api,errors}=await setup(page,[{
+    name:'burst.png',mimeType:'image/png',buffer:PNG.sync.write(f),
+  }]);
+  const norm=([x,y])=>[1000*x/f.width,1000*y/f.height];
+  const {x,y,w,h}=f.r.box;
+  api.regions=[{...sample,shape:f.r.shape.map(norm),box:[...norm([x,y]),...norm([x+w,y+h])]}];
+  await translate(page);
+  await clean(page);
+  await page.click('#boundaryPreview summary');
+  await expect(page.locator('#boundaryMessage')).toContainText(gap===3?'ตรวจพบขอบ':'ไม่สามารถ');
+  expect((await info(page)).status).toBe(gap===3?'applied':'blocked');
+  const expected={...f,data:Buffer.from(f.data)};
+  if(gap===3)for(let i=0;i<f.ink.length;i++)if(f.ink[i])expected.data.fill(255,i*4,i*4+4);
+  equalPixels(await png(page),expected);
+  equalPixels(PNG.sync.read(await download(page,'#originalExport')),f);
+  if(gap===3){
+    await page.click('#editCleanMaskBtn');
+    const box=await page.locator('#maskCanvas').boundingBox();
+    const point=(px,py)=>[box.x+px*box.width/f.width,box.y+py*box.height/f.height];
+    await page.mouse.move(...point(133,106));
+    await page.mouse.down();
+    await page.mouse.move(...point(223,107),{steps:12});
+    await page.mouse.up();
+    await page.click('#maskApplyBtn');
+    await page.waitForFunction(()=>window.__mts.currentPage().cleaningBoxes[0].result?.kind==='mask');
+    await page.click('#maskCloseBtn');
+    const manual=await png(page);
+    let changed=0;
+    for(let i=0;i<f.ink.length;i++){
+      if(manual.data.readUInt32LE(i*4)===f.data.readUInt32LE(i*4))continue;
+      if(!f.ink[i])throw Error('manual brush changed a non-text reference pixel '+i);
+      changed++;
+    }
+    expect(changed).toBeGreaterThan(0);
+  }
+  expect(errors).toEqual([]);
+});
+
+for (const k of [4,16,14,20]) test('BP browser boundary '+k,async({page})=>{
+  const f=fixture(k);
+  const file={name:'boundary.png',mimeType:'image/png',buffer:PNG.sync.write(f)};
+  const {api,errors}=await setup(page,k===4?[file,{...file,name:'other.png'}]:[file]);
+  const norm=([x,y])=>[1000*x/f.width,1000*y/f.height];
+  const shape=f.r.shape.map(norm);
+  api.regions=[{...sample,shape,box:[...shape[0],...shape[2]]}];
+  await translate(page);
+  await clean(page);
+  await page.click('#boundaryPreview summary');
+  await expect(page.locator('#boundaryMessage')).toContainText(k===14||k===20?'ไม่สามารถ':'ตรวจพบ');
+  const b=await info(page);
+  console.log('boundary',k,b.status,b.reasons);
+  const expected={...f,data:Buffer.from(f.data)};
+  if(k===14||k===20) expect(b.status).toBe('blocked');
+  else {
+    expect(b.status).toBe('applied');
+    for(let i=0;i<f.text.length;i++)if(f.text[i])expected.data.fill(255,i*4,i*4+4);
+  }
+  equalPixels(await png(page),expected);
+  equalPixels(PNG.sync.read(await download(page,'#originalExport')),f);
+  if(k===4){
+    const selectPage=async index=>{
+      await page.locator('.page-sheet').nth(index).locator('canvas').click({position:{x:10,y:10},force:true});
+      await page.waitForFunction(i=>window.__mts.currentPage()===window.__mts.state.pages[i],index);
+    };
+    await selectPage(1);
+    await translate(page);
+    const zip=await JSZip.loadAsync(await download(page,'#downloadAllBtn'));
+    const items=Object.values(zip.files).filter(entry=>entry.name.endsWith('.png'));
+    expect(items).toHaveLength(2);
+    const pages=await Promise.all(items.map(async item=>PNG.sync.read(await item.async('nodebuffer'))));
+    expect(pages.map(img=>comparePixels(img,expected).changedPixels).sort((a,b)=>a-b)).toEqual([0,1247]);
+    equalPixels(pages.find(img=>img.data.equals(f.data)),f);
+    await selectPage(0);
+    await page.click('#modeTextBtn');
+    await page.click('[data-tab="boxes"]');
+    await page.locator('.review-link').first().click();
+    await page.click('#editCleanMaskBtn');
+    const box=await page.locator('#maskCanvas').boundingBox();
+    const point=(x,y)=>[box.x+x*box.width/f.width,box.y+y*box.height/f.height];
+    await page.mouse.move(...point(135,105));
+    await page.mouse.down();
+    await page.mouse.move(...point(205,182),{steps:10});
+    await page.mouse.up();
+    await page.click('#maskApplyBtn');
+    await page.waitForFunction(()=>window.__mts.currentPage().cleaningBoxes[0].result?.kind==='mask');
+    await page.click('#maskCloseBtn');
+    const manual=await png(page);
+    for(let i=0;i<f.text.length;i++)if(!f.allowed[i]&&manual.data.readUInt32LE(4*i)!==f.data.readUInt32LE(4*i))throw Error('outside manual area '+i);
+    expect(comparePixels(manual,f).changedPixels).toBeGreaterThan(0);
+  }
+  expect(errors).toEqual([]);
+});
+
+for (const narrow of [false,true]) test('Glyph review '+(narrow?'outside geometry':'local re-clean'),async({page})=>{
+  const f=glyphFixture({ghost:true,narrow:narrow?'ui':false});
+  const {api,errors}=await setup(page,[{name:'glyph.png',mimeType:'image/png',
+    buffer:PNG.sync.write({width:f.width,height:f.height,data:f.original})}]);
+  const {x,y,w,h}=f.region.box;
+  const norm=([px,py])=>[px*1000/f.width,py*1000/f.height];
+  api.regions=[{...sample,shape:f.region.shape.map(norm),box:[...norm([x,y]),...norm([x+w,y+h])]}];
+  await translate(page);
+  await clean(page);
+  await expect(page.locator('#glyphReviewInfo')).toContainText(narrow?'เลยพื้นที่คลีน':'คลีนซ้ำเฉพาะจุดแล้ว');
+  const review=await page.evaluate(()=>__mts.currentPage().cleaningBoxes[0].result.glyphReview);
+  expect(review.passes).toBe(1);
+  expect(review.accepted).toBe(true);
+  expect(review.initialResidual).toBeGreaterThan(0);
+  expect((await info(page)).quality).toBe('needs-review');
+  await page.click('#boundaryPreview summary');
+  const exported=await png(page);
+  if(narrow){
+    let changed=0,unchanged=0;
+    for(let i=0;i<f.glyph.length;i++){
+      if(!(f.glyph[i]||f.aa[i])){
+        if(exported.data.readUInt32LE(i*4)!==f.original.readUInt32LE(i*4))throw Error('non-glyph pixel changed '+i);
+      }
+      else if(exported.data.readUInt32LE(i*4)!==f.original.readUInt32LE(i*4)){
+        if(i%f.width>=f.region.shape[1][0])throw Error('glyph outside the polygon changed '+i);
+        changed++;
+      }
+      else unchanged++;
+    }
+    expect(changed).toBeGreaterThan(0);
+    expect(unchanged).toBeGreaterThan(0);
+    expect(review.outsideGeometry).toBeGreaterThan(0);
+  }else equalPixels(exported,{width:f.width,height:f.height,data:f.reference});
+  equalPixels(PNG.sync.read(await download(page,'#originalExport')),{width:f.width,height:f.height,data:f.original});
+  await page.click('#approveClean');
+  await page.click('#modeTextBtn');
+  await expect(page.locator(overlay)).toHaveText('ทดสอบ');
+  expect(errors).toEqual([]);
+});
+
+const root = process.env.MTS_EVIDENCE_ROOT || path.resolve('.freebuff/phase5');
+const dataset = path.join(root, 'real-image-dataset');
+const manual = path.join(root, 'diag-5221/manual.json');
+const registry = path.join(dataset, 'dataset-registry.json');
+const output = '.freebuff/phase5/e2e-results/review';
+const draft = '.bl-text-input';
+const overlay = '.page-sheet.active .bubble-edit';
+const sha = data => crypto.createHash('sha256').update(data).digest('hex');
+const read = name => JSON.parse(fs.readFileSync(name, 'utf8'));
+const sample = {
+  box: [150, 200, 550, 433.3333333333333],
+  shape: [[150, 200], [550, 200], [550, 433.3333333333333], [150, 433.3333333333333]],
+  original: '原文', translation: 'ทดสอบ', color: '#141414',
+};
+
+async function setup(page, files = [FIXTURES.page]) {
+  const errors = collectErrors(page);
+  const api = { regions: [sample], count: 0 };
+  await page.route('**/api/**', async route => {
+    const url = new URL(route.request().url());
+    const data = { configured: true, serverless: true, models: [], keys: [] };
+    if (url.pathname === '/api/translate') {
+      api.count++;
+      if (api.wait) await api.wait;
+      return route.fulfill({ json: { regions: api.regions, terms: [] } });
+    }
+    return route.fulfill({ json: data });
+  });
+  await boot(page, files);
+  await page.click('[data-tab="style"]');
+  if (await page.isChecked('#styleAutoTrim')) await page.click('label.switch:has(#styleAutoTrim)');
+  await page.click('[data-tab="boxes"]');
+  return { errors, api };
+}
+
+async function translate(page) {
+  await Promise.all([page.waitForResponse(r => r.url().endsWith('/api/translate')), page.click('#retranslateBtn')]);
+  await page.waitForFunction(() => window.__mts.currentPage().status === 'done');
+  await expect(page.locator(draft).first()).toHaveValue('ทดสอบ');
+  await expect(page.locator(overlay)).toHaveCount(0);
+}
+
+async function clean(page) {
+  await page.locator('.review-link').first().click();
+  await page.click('#applySelectedCleanBtn');
+  await expect(page.locator(overlay)).toHaveCount(0);
+}
+
+async function download(page, selector = '#exportPngBtn', text = true) {
+  await page.click('#downloadPageBtn');
+  if ((await page.isChecked('#exportTextChk')) !== text) await page.click('.export-check');
+  const [file] = await Promise.all([page.waitForEvent('download'), page.click(selector)]);
+  return fs.readFileSync(await file.path());
+}
+
+async function png(page, name, text = true) {
+  const buf = await download(page, '#exportPngBtn', text);
+  if (name) {
+    fs.mkdirSync(output, { recursive: true });
+    fs.writeFileSync(path.join(output, name + '.png'), buf);
+  }
+  return PNG.sync.read(buf);
+}
+
+function equalPixels(actual, expected) {
+  expect([actual.width, actual.height]).toEqual([expected.width, expected.height]);
+  expect(Buffer.compare(actual.data, expected.data)).toBe(0);
+}
+
+// Construct expected pixels directly from fixture geometry, without application gates.
+function cleanFixture() {
+  const expected = PNG.sync.read(fs.readFileSync(FIXTURES.page));
+  for (const { x,y,w,h } of SYNTH.TEXT_BLOCKS) {
+    for (let row = y; row < y+h; row++) expected.data.fill(255, (row*400+x)*4, (row*400+x+w)*4);
+  }
+  return expected;
+}
+
+async function info(page) {
+  return page.evaluate(() => {
+    const p = window.__mts.currentPage();
+    const b = p.cleaningBoxes[0];
+    return { status: b.status, quality: b.quality, revision: b.result?.revision,
+      reasons: b.reasons, text: p.regions[0].translation, approval: b.approval };
+  });
+}
+
+test('WF-B01 draft, approval, fixed font, revoke, undo/redo, reapply and revert', async ({page}) => {
+  // Expose only the existing glyph painter for a separate, explicit expected
+  // composite. Neither the production gate nor paintPage chooses its inputs.
+  await page.route('**/app.js', async route=>{
+    const response=await route.fetch();
+    await route.fulfill({response,body:(await response.text())+
+      '\nwindow.paintExpected = (ctx,r) => drawRegionText(ctx,r,layoutText(ctx,r.translation,r,state.lang));'});
+  });
+  const { errors, api } = await setup(page);
+  await translate(page);
+  expect((await info(page)).status).toBe('pending');
+  equalPixels(await png(page, 'pending'), PNG.sync.read(fs.readFileSync(FIXTURES.page)));
+  await expect(page.locator('#toast')).toContainText('1 กล่อง');
+  await page.locator(draft).fill('ข้อความ');
+  await clean(page);
+  expect(await info(page)).toMatchObject({ status:'applied', quality:'needs-review', text:'ข้อความ' });
+  const expected = cleanFixture();
+  equalPixels(await png(page, 'review'), expected);
+  await page.evaluate(() => { window.layerBefore = window.__mts.currentPage().cleaningLayer; });
+  await page.click('#approveClean');
+  const initial = await info(page);
+  expect(initial.approval).toBe(initial.revision);
+  await expect(page.locator(overlay)).toHaveCount(0);
+  await page.click('#modeTextBtn');
+  await expect(page.locator(overlay)).toHaveText('ข้อความ');
+  const size = await page.locator('.bubble').first().getAttribute('data-effective-font-size');
+  await page.locator(draft).fill('ข้อความยาวมาก'.repeat(8));
+  await expect(page.locator('.bubble').first()).toHaveAttribute('data-effective-font-size', size);
+  await page.locator(draft).fill('ข้อความ');
+  await page.waitForTimeout(750);
+  expect(await page.evaluate(() => window.layerBefore === window.__mts.currentPage().cleaningLayer)).toBe(true);
+  const marked = await png(page, 'approved');
+  expect(comparePixels(marked, expected).changedPixels).toBeGreaterThan(0);
+  const reference = await page.evaluate(async src => {
+    const c=document.createElement('canvas'), img=new Image();
+    img.src=src;
+    await img.decode();
+    c.width=400; c.height=300;
+    const ctx=c.getContext('2d');
+    ctx.drawImage(img,0,0);
+    ctx.textBaseline='middle';
+    window.paintExpected(ctx,window.__mts.currentPage().regions[0]);
+    return c.toDataURL().split(',')[1];
+  },'data:image/png;base64,'+PNG.sync.write(expected).toString('base64'));
+  equalPixels(marked,PNG.sync.read(Buffer.from(reference,'base64')));
+  for (let i=0; i<400*300; i++) {
+    const x=i%400, y=Math.floor(i/400);
+    if (x>=58 && x<=222 && y>=58 && y<=132) continue;
+    if (marked.data.readUInt32LE(i*4) !== expected.data.readUInt32LE(i*4)) throw Error('unexpected mark at '+i);
+  }
+  equalPixels(await png(page, null, false), expected);
+  await page.click('.review-link');
+  await page.click('#revokeClean');
+  equalPixels(await png(page, 'revoked'), expected);
+  await page.click('#cleanUndoBtn');
+  expect((await info(page)).approval).toBe(initial.revision);
+  await page.click('#cleanRedoBtn');
+  expect((await info(page)).approval).toBeNull();
+  await page.click('#approveClean');
+  await page.click('#applySelectedCleanBtn');
+  expect((await info(page)).revision).not.toBe(initial.revision);
+  await expect(page.locator('#approveClean')).toBeEnabled();
+  await page.click('#revertSelectedCleanBtn');
+  equalPixels(await png(page), PNG.sync.read(fs.readFileSync(FIXTURES.page)));
+  expect(api.count).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test('WF-B02 two owners, error state injection, explicit free text, mixed ZIP', async ({page}) => {
+  const {api,errors} = await setup(page,[FIXTURES.page,FIXTURES.alt]);
+  api.regions = [sample, {...sample, box:[700,550,950,800], shape:null}];
+  await translate(page);
+  await expect(page.locator(draft)).toHaveCount(2);
+  await clean(page);
+  await page.click('#approveClean');
+  await page.click('#modeTextBtn');
+  await expect(page.locator(overlay)).toHaveCount(1);
+  await page.evaluate(() => {
+    const b = window.__mts.currentPage().cleaningBoxes[1];
+    b.status = 'error';
+    b.pendingApply = false;
+    b.reasons = ['inpaint-error'];
+  });
+  await page.click('#modeCleanBtn');
+  await page.click('#modeTextBtn');
+  await expect(page.locator(overlay)).toHaveCount(1);
+  await expect(page.locator('.bl-item').last()).toContainText('คลีนไม่สำเร็จ');
+  const first = await png(page);
+  await page.locator('.page-sheet').nth(1).locator('canvas').click({position:{x:20,y:20},force:true});
+  await addTextBox(page,'เครดิต');
+  const second = await png(page);
+  expect(comparePixels(second,PNG.sync.read(fs.readFileSync(FIXTURES.alt))).changedPixels).toBeGreaterThan(0);
+  const zip = await JSZip.loadAsync(await download(page,'#downloadAllBtn'));
+  const files = Object.values(zip.files).filter(f=>f.name.endsWith('.png'));
+  expect(files).toHaveLength(2);
+  const all = await Promise.all(files.map(async f=>PNG.sync.read(await f.async('nodebuffer'))));
+  for (const expected of [first,second]) expect(all.some(img=>img.data.equals(expected.data))).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test('WF-B04 error, rollback, geometry invalidation, confirmed exemption', async ({page}) => {
+  const {errors} = await setup(page);
+  await translate(page);
+  // Fault injection is confined to this browser context. Throw inside fillErase.
+  const failNextFill = () => page.evaluate(() => {
+    const proto = CanvasRenderingContext2D.prototype;
+    const fill = proto.fill;
+    proto.fill = function(...args) {
+      if (this.canvas.width === 400 && this.canvas.height === 300) {
+        proto.fill = fill;
+        throw new Error('controlled canvas failure');
+      }
+      return fill.apply(this,args);
+    };
+  });
+  await failNextFill();
+  await clean(page);
+  expect((await info(page)).status).toBe('error');
+  await expect(page.locator('#approveClean')).toBeDisabled();
+  equalPixels(await png(page),PNG.sync.read(fs.readFileSync(FIXTURES.page)));
+  await page.click('#applySelectedCleanBtn');
+  await page.click('#approveClean');
+  const old = await info(page);
+  await failNextFill();
+  await page.click('#applySelectedCleanBtn');
+  expect(await info(page)).toEqual(old);
+  await dragLocator(page,page.locator('.clean-box.sel .clean-move'),10,8);
+  expect(await info(page)).toMatchObject({quality:'stale',status:'pending',approval:null});
+  await expect(page.locator('#approveClean')).toBeDisabled();
+  await page.click('#modeTextBtn');
+  await expect(page.locator(overlay)).toHaveCount(0);
+  page.once('dialog', d => d.dismiss());
+  await page.click('.independent-text');
+  await expect(page.locator(overlay)).toHaveCount(0);
+  page.once('dialog', d => d.accept());
+  await page.click('.independent-text');
+  await expect(page.locator(overlay)).toHaveText('ทดสอบ');
+  await page.click('#undoBtn');
+  await expect(page.locator(overlay)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('WF-B05 review invalidation after settings, batch and pending export', async ({page}) => {
+  const {errors}=await setup(page);
+  await translate(page);
+  await page.click('#modeCleanBtn');
+  await page.click('#recleanPageBtn');
+  await expect(page.locator('#reviewSummary')).toContainText('รอตรวจสอบ');
+  await page.locator('.clean-box').first().click();
+  await page.click('#approveClean');
+  await page.locator('#cleanStrength').evaluate(el=>{
+    el.value='60'; el.dispatchEvent(new Event('input',{bubbles:true}));
+  });
+  expect((await info(page)).approval).toBeNull();
+  equalPixels(await png(page),cleanFixture());
+  await page.click('#modeTextBtn');
+  await expect(page.locator(overlay)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('WF-B03 late mock response cannot overwrite edited draft', async ({page}) => {
+  const {api,errors} = await setup(page);
+  await translate(page);
+  let release;
+  api.wait = new Promise(done=>{release=done;});
+  await Promise.all([page.waitForRequest(r=>r.url().endsWith('/api/translate')),page.click('#retranslateBtn')]);
+  try { await page.locator(draft).fill('ฉบับล่าสุด'); } finally { release(); }
+  await page.waitForFunction(()=>window.__mts.currentPage().status !== 'translating');
+  expect((await info(page)).text).toBe('ฉบับล่าสุด');
+  await expect(page.locator(overlay)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('WF-B06 explicit caption dependency and invalidation across modes', async ({page}) => {
+  const {errors}=await setup(page);
+  await translate(page);
+  await addTextBox(page,'หมายเหตุ');
+  await expect(page.locator(overlay)).toHaveCount(1);
+  const link = page.locator('.bl-item details');
+  await link.locator('summary').click();
+  await link.locator('input').check();
+  await expect(page.locator(overlay)).toHaveCount(0);
+  await clean(page);
+  await page.click('#approveClean');
+  await page.click('#modeTextBtn');
+  await expect(page.locator(overlay)).toHaveCount(2);
+  await page.locator('.review-link').first().click();
+  await page.click('#revertSelectedCleanBtn');
+  await page.click('#modeTextBtn');
+  await expect(page.locator(overlay)).toHaveCount(0);
+  await expect(page.locator(draft).last()).toHaveValue('หมายเหตุ');
+  expect(errors).toEqual([]);
+});
+
+function annotation(name) {
+  const {region:r} = read(manual).find(t=>t.name===name);
+  const {x,y,w,h}=r.box;
+  const norm=([a,b])=>[a*1000/970,b*1000/1724];
+  return {...sample, box:[...norm([x,y]),...norm([x+w,y+h])],shape:r.shape.map(norm),glow:r.glow,color:r.color};
+}
+function fileFor(id) {
+  const item=read(registry).cases.find(r=>r.id===id);
+  const f=path.join(dataset,item.path);
+  expect(sha(fs.readFileSync(f))).toBe(item.sha256);
+  return f;
+}
+
+test.describe('Local dataset only',()=>{
+  test.skip(!fs.existsSync(registry)||!fs.existsSync(manual),'Local annotations and user images required');
+
+  test('R-07 original chroma pixel stays unchanged in downloaded PNG',async({page})=>{
+    const {api,errors}=await setup(page,[fileFor('R-07')]);
+    const annotated=JSON.parse(fs.readFileSync(path.join(root,'diag-5223','annotations.json'),'utf8'))
+      .find(row=>row.name==='R-07').region;
+    const {x,y,w,h}=annotated.box;
+    const norm=([u,v])=>[1000*u/640,1000*v/500];
+    api.regions=[{...sample,box:[...norm([x,y]),...norm([x+w,y+h])],shape:annotated.shape.map(norm)}];
+    const before=PNG.sync.read(await download(page,'#originalExport'));
+    await translate(page);
+    await clean(page);
+    expect((await info(page)).status).toBe('applied');
+    const result=await png(page);
+    const target=(291*640+576)*4;
+    expect([...before.data.subarray(target,target+4)]).toEqual([252,255,105,255]);
+    expect(result.data.readUInt32LE(target)).toBe(before.data.readUInt32LE(target));
+    expect(comparePixels(before,result).changedPixels).toBeGreaterThan(3000);
+    for(let i=0;i<640*500;i++){
+      const u=i%640,v=Math.floor(i/640);
+      if(u>=247&&u<480&&v>=171&&v<373)continue;
+      if(before.data.readUInt32LE(4*i)!==result.data.readUInt32LE(4*i))
+        throw Error('changed a pixel outside the original R-07 annotation at '+u+','+v);
+    }
+    expect(errors).toEqual([]);
+  });
+
+  test('BP local R-12 offset preserves tail and watch area',async({page})=>{
+    const {api,errors}=await setup(page,[fileFor('R-12')]);
+    api.regions=[annotation('offset')];
+    const original=PNG.sync.read(await download(page,'#originalExport'));
+    await translate(page);
+    await clean(page);
+    expect((await info(page)).status).toBe('applied');
+    const out=await png(page);
+    let changed=0;
+    for(let i=0;i<970*1724;i++){
+      const x=i%970,y=Math.floor(i/970);
+      if(original.data.readUInt32LE(4*i)===out.data.readUInt32LE(4*i))continue;
+      if(!((x>=111&&x<409&&y>=278&&y<334)||(x>=110&&x<430&&y>=345&&y<402)))
+        throw Error('outside manual text bounds '+x+','+y);
+      changed++;
+    }
+    expect(changed).toBeGreaterThan(7000);
+    expect(errors).toEqual([]);
+  });
+
+  test('MVP R-22 brush repairs a gold stroke without changing surrounding book artwork',async({page})=>{
+    const {api,errors}=await setup(page,[fileFor('R-22')]);
+    api.regions=[annotation('book')];
+    const original=PNG.sync.read(await download(page,'#originalExport'));
+    await translate(page);
+    await clean(page);
+    expect((await info(page)).status).toBe('blocked');
+    await expect(page.locator('#cleanBoxInfo')).toContainText('ตรวจจับตัวอักษรไม่ครบ');
+    await page.click('#editCleanMaskBtn');
+    await expect(page.locator('#maskInfo')).toContainText('เลี่ยงเส้นขอบและลายภาพ');
+    await page.locator('#maskSize').fill('8');
+    const view=await page.locator('#maskCanvas').boundingBox();
+    const px=x=>view.x+x*view.width/original.width;
+    const py=y=>view.y+y*view.height/original.height;
+    // The upper stem of the gold plus, marked on the original book image.
+    await page.mouse.move(px(660),py(687));
+    await page.mouse.down();
+    await page.mouse.move(px(660),py(693),{steps:5});
+    await page.mouse.up();
+    await page.click('#maskApplyBtn');
+    await page.waitForFunction(()=>__mts.currentPage().cleaningBoxes[0].result?.kind==='mask');
+    await page.click('#maskCloseBtn');
+    expect((await info(page)).quality).toBe('needs-review');
+    const composite=await png(page,'book-manual-mvp',false);
+    equalPixels(await png(page),composite);
+    expect([composite.width,composite.height]).toEqual([original.width,original.height]);
+    let changed=0, brightBefore=0, brightAfter=0;
+    for(let i=0;i<original.width*original.height;i++){
+      const x=i%original.width,y=Math.floor(i/original.width);
+      const inBrush=x>=654&&x<667&&y>=680&&y<700;
+      if(inBrush&&original.data[i*4+1]>228)brightBefore++;
+      if(inBrush&&composite.data[i*4+1]>228)brightAfter++;
+      if(original.data.readUInt32LE(i*4)===composite.data.readUInt32LE(i*4))continue;
+      if(!inBrush)throw Error('outside the marked book stroke '+x+','+y);
+      changed++;
+    }
+    expect(changed).toBeGreaterThan(15);
+    expect(brightAfter).toBeLessThan(brightBefore);
+    await page.click('#cleanUndoBtn');
+    equalPixels(await png(page),original);
+    await page.click('#cleanRedoBtn');
+    equalPixels(await png(page),composite);
+    equalPixels(PNG.sync.read(await download(page,'#originalExport')),original);
+    await page.click('#modeTextBtn');
+    await expect(page.locator(overlay)).toHaveCount(0);
+    await expect(page.locator(draft)).toHaveValue('ทดสอบ');
+    expect(errors).toEqual([]);
+  });
+
+  for (const [id,name] of [['R-22','book'],['R-22','glow'],['R-12','fill']]) {
+    test('WF-REAL-'+name+' mock translation and review',async({page})=>{
+      const f=fileFor(id);
+      const {api,errors}=await setup(page,[f]);
+      api.regions=[annotation(name)];
+      const original=PNG.sync.read(await download(page,'#originalExport'));
+      expect([original.width,original.height]).toEqual([970,1724]);
+      await translate(page);
+      equalPixels(await png(page),original);
+      const start=Date.now();
+      await clean(page);
+      const b=await info(page);
+      console.log('WF',id,name,Date.now()-start,b.status,b.quality,b.reasons);
+      const composite=await png(page,name,false);
+      equalPixels(await png(page),composite);
+      if(name==='book'){
+        expect(b.status).toBe('blocked');
+        expect(b.reasons).toContain('mask-too-small');
+        await expect(page.locator('#cleanBoxInfo')).toContainText('mask-too-small');
+        await expect(page.locator('#approveClean')).toBeDisabled();
+        equalPixels(composite,original);
+      } else {
+        expect(b).toMatchObject({status:'applied',quality:'needs-review'});
+        expect(comparePixels(composite,original).changedPixels).toBeGreaterThan(0);
+        if(name==='glow'){
+          await page.click('#rejectClean');
+          expect((await info(page)).quality).toBe('rejected');
+          await expect(page.locator('#approveClean')).toBeDisabled();
+          await expect(page.locator('#applySelectedCleanBtn')).toBeEnabled();
+        } else {
+          // The manually inspected white fill must preserve the boundary and erase dark ink.
+          for(let i=0;i<970*1724;i++){
+            const x=i%970,y=Math.floor(i/970);
+            if(x>=113&&x<427&&y>=279&&y<400&&composite.data[i*4]<100)throw Error('residual ink');
+            if(((x-263)/200)**2+((y-342)/143)**2>1 && original.data.readUInt32LE(4*i)!==composite.data.readUInt32LE(4*i))throw Error('border changed');
+          }
+          await page.click('#approveClean');
+          await page.click('#modeTextBtn');
+          await expect(page.locator(overlay)).toHaveText('ทดสอบ');
+          expect(comparePixels(await png(page,'fill-typeset'),composite).changedPixels).toBeGreaterThan(0);
+          await page.click('.review-link');
+          await page.click('#revertSelectedCleanBtn');
+          equalPixels(await png(page),original);
+          await page.click('#cleanUndoBtn');
+          expect((await info(page)).quality).toBe('manual-approved');
+          await page.click('#cleanRedoBtn');
+          equalPixels(await png(page),original);
+        }
+      }
+      await page.click('#modeTextBtn');
+      await expect(page.locator(overlay)).toHaveCount(0);
+      await expect(page.locator(draft)).toHaveValue('ทดสอบ');
+      equalPixels(PNG.sync.read(await download(page,'#originalExport')),original);
+      expect(fileFor(id)).toBe(f);
+      expect(errors).toEqual([]);
+    });
+  }
+
+  test('WF-SMOKE-01 coloured, irregular, small and outside text stay drafts',async({page})=>{
+    const ids=['R-07','R-19','R-20','R-29','R-30'];
+    const {errors}=await setup(page,ids.map(id=>({name:path.basename(fileFor(id)),mimeType:'image/jpeg',buffer:fs.readFileSync(fileFor(id))})));
+    for(let i=0;i<ids.length;i++){
+      await page.locator('.page-sheet').nth(i).locator('canvas').click({position:{x:10,y:10},force:true});
+      await page.waitForFunction(i=>window.__mts.currentPage()===window.__mts.state.pages[i],i);
+      await translate(page);
+      equalPixels(await png(page),PNG.sync.read(await download(page,'#originalExport')));
+    }
+    ids.forEach(fileFor);
+    expect(errors).toEqual([]);
+  });
+});

@@ -196,6 +196,7 @@
             </button>
             <div id="exportMenu" class="export-menu" hidden>
               <div class="export-group">ภาพเดี่ยว (PNG ความละเอียดต้นฉบับ)</div>
+              <button type="button" id="originalExport">ภาพต้นฉบับ (PNG)</button>
               <button id="exportPngBtn" type="button">หน้านี้ (PNG)</button>
               <button id="downloadAllBtn" type="button" disabled>หน้าที่เลือก (ZIP ของ PNG)</button>
               <label class="export-check"><input id="exportTextChk" type="checkbox" checked> ใส่ข้อความแปล (ปิด = ภาพคลีนอย่างเดียว)</label>
@@ -225,7 +226,7 @@
             คลิกกล่องในรูปเพื่อแก้ข้อความ ระบบจะแปลข้อความนั้นและจัดขนาดตัวอักษรให้พอดีกล่อง · ข้อความที่ AI จับไม่ครบ กด “คลีนเอง” แล้วลากกรอบบนรูปเพื่อลบ
           </div>
           <div class="pane-row">
-            <button id="addBoxBtn" class="btn ghost" type="button" disabled>＋ เพิ่มกล่อง</button>
+            <button id="addBoxBtn" class="btn ghost" type="button" disabled title="เพิ่มข้อความโดยไม่ลบภาพเดิม">＋ ข้อความอิสระ — ไม่ต้องคลีน</button>
             <button id="pickTextBtn" class="btn ghost" type="button" disabled title="ลากกรอบรอบข้อความบนรูปที่ AI จับไม่ครบ ให้ AI อ่านข้อความและแปลให้">＋ สร้างบับเบิลจากรูป</button>
             <button id="cleanToolBtn" class="btn ghost" type="button" disabled title="ลากกรอบบนรูปเพื่อคลีนข้อความที่ AI จับไม่ครบ">คลีนเอง</button>
           </div>
@@ -392,9 +393,21 @@
             <button id="cleanUndoBtn" class="btn ghost" type="button" title="Undo เฉพาะ Cleaning (ไม่ย้อนข้อความ)">Undo คลีน</button>
             <button id="cleanRedoBtn" class="btn ghost" type="button" title="Redo เฉพาะ Cleaning">Redo คลีน</button>
           </div>
+          <div id="reviewSummary" class="cb-info" aria-live="polite"></div>
           <div class="scard" id="cleanBoxPanel" hidden>
             <div class="mem-head"><strong>Cleaning Box ที่เลือก</strong><span class="bl-tag" id="cleanBoxStatus">-</span></div>
             <div class="cb-info" id="cleanBoxInfo"></div>
+            <div class="cb-info" id="glyphReviewInfo" role="status" hidden></div>
+            <details id="boundaryPreview">
+              <summary>ตรวจขอบและพื้นที่คลีน</summary>
+              <div id="boundaryMessage" role="status"></div>
+              <canvas id="boundaryMap" style="width:100%"></canvas>
+            </details>
+            <div class="pane-row">
+              <button type="button" class="btn ghost" id="approveClean">ยืนยันว่าคลีนเรียบร้อย</button>
+              <button type="button" class="btn ghost" id="rejectClean">ไม่ผ่าน</button>
+              <button type="button" class="btn ghost" id="revokeClean">ยกเลิกการยืนยัน</button>
+            </div>
             <div class="pane-row">
               <button id="applySelectedCleanBtn" class="btn ghost" type="button" title="คลีน Cleaning Box นี้และบันทึกผลลง Cleaning Layer">คลีนกล่องนี้</button>
               <button id="previewSelectedCleanBtn" class="btn ghost" type="button" title="ดูตัวอย่างก่อน/หลังของ Cleaning Box นี้ (ไม่บันทึก)">ดูตัวอย่าง</button>

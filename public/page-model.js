@@ -7,6 +7,108 @@
 
 export const MODEL_VERSION = 2;
 
+// Execution success is not evidence that lettering has been removed.
+export const QUALITY = Object.freeze({
+  NEW: 'unreviewed', REVIEW: 'needs-review', VERIFIED: 'verified',
+  APPROVED: 'manual-approved', REJECTED: 'rejected', STALE: 'stale',
+});
+
+export function geometryKey(b) {
+  return JSON.stringify([b.box, b.polygon, b.shapeFrac, b.rot, b.settings,
+    b.cleaningMode, b.glow, b.regionKind, b.cleanConfidence]);
+}
+
+export function invalidateReview(b) {
+  b.quality = b.result || b.approval ? QUALITY.STALE : QUALITY.NEW;
+  b.approval = null;
+}
+
+// Called after composition, never by the approval UI. Identity survives an
+// equivalent cache rebuild, but not a new Apply, replacement or geometry.
+export function registerResult(page, b, signature, mode, strength) {
+  if (b.status !== CLEAN_STATUS.APPLIED || b.reverted || b.pendingApply) return;
+  if (signature === 'err' || signature === 'empty') {
+    b.status = CLEAN_STATUS.ERROR;
+    b.reasons = ['result-unavailable'];
+    invalidateReview(b);
+    return;
+  }
+  const context = JSON.stringify([page.id, b.id, geometryKey(b), page._imgCleanRev || 0,
+    b.result?.patch?.id, signature, mode, strength]);
+  if (b.result?.context === context && b.result.revision &&
+      b.result.owner === b.id && b.result.pageId === page.id) return;
+  b.previousResult = null;
+  const changed = Boolean(b.approval);
+  b.result = { ...b.result, pageId: page.id, owner: b.id, revision: newId('result'),
+    geometry: geometryKey(b), context, baseRevision: page._imgCleanRev || 0, mode, strength };
+  b.quality = changed ? QUALITY.STALE : QUALITY.REVIEW;
+  b.approval = null;
+}
+
+export function reviewable(page, b) {
+  const result = b?.result;
+  return Boolean(page?.id && b && page.cleaningBoxes.includes(b) && !page._maskBusy &&
+    b.status === CLEAN_STATUS.APPLIED && !b.pendingApply && !b.reverted &&
+    result?.revision && result.owner === b.id && result.pageId === page.id &&
+    result.geometry === geometryKey(b) && result.baseRevision === (page._imgCleanRev || 0) &&
+    (result.kind !== 'mask' || (result.patch?.canvas && result.patch.owner === b.id)));
+}
+
+export function reviewResult(page, b, action, revision) {
+  if (!reviewable(page, b) || revision !== b.result.revision ||
+      (action === QUALITY.APPROVED && b.quality === QUALITY.REJECTED) ||
+      ![QUALITY.APPROVED, QUALITY.REJECTED, QUALITY.REVIEW].includes(action)) return false;
+  b.quality = action;
+  b.approval = action === QUALITY.APPROVED ? revision : null;
+  return true;
+}
+
+export function approved(page, b) {
+  return reviewable(page, b) && b.quality === QUALITY.APPROVED && b.approval === b.result.revision;
+}
+
+export function dependencies(page, region) {
+  if (Array.isArray(region.cleaningIds)) return region.cleaningIds;
+  return (page.cleaningBoxes || []).filter(b => b.legacyRegionId === region.id).map(b => b.id);
+}
+
+// Regions are the live edit model behind TextBoxes. Require explicit provenance
+// for independent lettering. An unlinked OCR or legacy region fails closed.
+export function canRenderTextBox(page, item, enabled = true) {
+  if (!enabled || !page?.id || !item?.id) return false;
+  const region = page.textBoxes?.includes(item)
+    ? page.regions?.find(r => r.id === item.legacyRegionId) : item;
+  if (!region || !page.regions?.includes(region) ||
+      region.visible === false || page._maskBusy ||
+      !(region.translation?.trim() || region.image)) return false;
+  if (region.independent === true && (region.source === 'manual' || region.confirmedFree === true)) return true;
+  if (region.source === 'ocr' && region.draftPageId !== page.id) return false;
+  if (!Array.isArray(page.cleaningBoxes)) return false;
+  const ids = dependencies(page, region);
+  return ids.length > 0 && ids.every(id => {
+    const matches = page.cleaningBoxes.filter(b => b.id === id);
+    return matches.length === 1 && approved(page, matches[0]);
+  });
+}
+
+export function stageDraft(page, regions) {
+  for (const r of regions) {
+    r.source = 'ocr';
+    r.ocrStatus = 'detected';
+    r.draftPageId = page.id;
+    r.translationStatus = 'draft';
+    r.independent = false;
+    r.confirmedFree = false;
+    r.cleaningIds = ['clean-' + r.id];
+  }
+  migratePageModel(page);
+  syncTextBoxesFromRegions(page);
+  const ids = new Set(regions.map(r => r.id));
+  for (const b of page.cleaningBoxes) {
+    if (ids.has(b.legacyRegionId)) b.pendingApply = true;
+  }
+}
+
 export const CLEAN_STATUS = Object.freeze({
   PENDING: 'pending',
   PROCESSING: 'processing',
@@ -172,6 +274,8 @@ export function createCleaningBox(geometry, opts = {}) {
     pendingApply: Boolean(opts.pendingApply),
     // result is owned by this CleaningBox only. { kind: 'mask', patch } is a
     // per-box patch (absolute page coordinates, transparent outside the mask).
+    quality: opts.quality || (opts.result ? QUALITY.REVIEW : QUALITY.NEW),
+    approval: opts.approval || null,
     result: opts.result || null,
     reasons: Array.isArray(opts.reasons) ? opts.reasons.slice() : [],
     legacyRegionId: opts.legacyRegionId || null,
@@ -288,8 +392,10 @@ export function updateCleaningBox(page, id, patch = {}) {
   if (patch.pendingApply !== undefined) { b.pendingApply = Boolean(patch.pendingApply); invalidate = true; }
   // resetResult clears the box-owned result. The caller may pass keepPatch to
   // keep the owned patch while forcing a fresh spec (not used by revert/delete).
+  if (patch.pendingApply && b.result) b.previousResult = b.result;
   if (patch.resetResult && !patch.keepPatch) { b.result = null; invalidate = true; }
   else if (patch.resetResult) { b._spec = null; invalidate = true; }
+  if (invalidate || patch.result !== undefined || (patch.status && patch.status !== CLEAN_STATUS.APPLIED)) invalidateReview(b);
   if (invalidate) {
     b._spec = null; // force a fresh spec; the old cached patch is no longer trusted
     if (patch.status === undefined) b.status = CLEAN_STATUS.PENDING;
@@ -305,6 +411,7 @@ export function setCleaningBoxStatus(page, id, status, opts = {}) {
   const b = page.cleaningBoxes.find((x) => x && x.id === id);
   if (!b) return null;
   if (status !== undefined && STATUS_VALUES.has(status)) b.status = status;
+  if (b.approval && [CLEAN_STATUS.ERROR, CLEAN_STATUS.BLOCKED, CLEAN_STATUS.PENDING].includes(status)) invalidateReview(b);
   if (opts.reasons !== undefined) b.reasons = Array.isArray(opts.reasons) ? opts.reasons.slice() : [];
   if (opts.result !== undefined) b.result = opts.result;
   b.updatedAt = Date.now();
@@ -342,6 +449,11 @@ export function createTextBox(geometry, opts = {}) {
     geometry: g,
     box: g,
     content: String(opts.content ?? ''),
+    cleaningIds: opts.cleaningIds?.slice(),
+    independent: Boolean(opts.independent),
+    source: opts.source,
+    ocrStatus: opts.ocrStatus,
+    translationStatus: opts.translationStatus,
     fontFamily: opts.fontFamily || st.font || 'sans',
     fontSize: opts.fontSize ?? st.fontSize ?? null,
     color: opts.color || st.color || '#141414',
@@ -384,6 +496,9 @@ export function textBoxFromRegion(region, opts = {}) {
     id: opts.id || region.id,
     legacyRegionId: region.id,
     content: region.translation || '',
+    cleaningIds: region.cleaningIds,
+    independent: region.independent, source: region.source,
+    ocrStatus: region.ocrStatus, translationStatus: region.translationStatus,
     fontFamily: region.font || 'sans',
     fontSize: region.fontSize ?? null,
     color: region.color || '#141414',
@@ -532,7 +647,7 @@ export function migratePageModel(page) {
         tbByRegion.set(r.id, tb);
         report.textBoxes++;
       }
-      if (r.box && !cbByRegion.has(r.id)) {
+      if (r.source !== 'manual' && r.box && !cbByRegion.has(r.id)) {
         const cb = cleaningBoxFromRegion(r, { id: 'clean-' + r.id });
         if (cb) {
           page.cleaningBoxes.push(cb);
@@ -563,6 +678,7 @@ export function migratePageModel(page) {
     }
   }
 
+  for (const b of page.cleaningBoxes) b.quality ??= b.result ? QUALITY.REVIEW : QUALITY.NEW;
   page._modelVersion = MODEL_VERSION;
   report.migrated = prevVersion !== MODEL_VERSION || report.textBoxes > 0 || report.cleaningBoxes > 0;
   return report;
@@ -606,7 +722,7 @@ export function historyRedo(history, currentSnapshot) {
   if (!history || !Array.isArray(history.redo) || !history.redo.length) return null;
   const snap = history.redo.pop();
   if (!Array.isArray(history.undo)) history.undo = [];
-  history.undo.push(currentSnapshot);
+  history.undo.push(snap);
   return snap;
 }
 
@@ -616,7 +732,7 @@ const TEXT_REGION_FIELDS = [
   'translation', 'original', 'parts', 'color', 'color2', 'gradientAngle', 'bold', 'italic',
   'align', 'font', 'fontPick', 'fontSize', 'outlineColor', 'glowColor', 'glow', 'angle',
   'size', 'offset', 'opacity', 'rot', 'skewX', 'skewY', 'image', 'visible', 'kind',
-  'lineHeight', 'wrapping', 'autoFit',
+  'lineHeight', 'wrapping', 'autoFit', 'source', 'independent', 'confirmedFree', 'cleaningIds', 'draftPageId', 'ocrStatus', 'translationStatus',
 ];
 
 function cloneTextRegion(r) {
@@ -624,7 +740,7 @@ function cloneTextRegion(r) {
   for (const f of TEXT_REGION_FIELDS) {
     const v = r[f];
     if (v === undefined) continue;
-    if (f === 'parts' || f === 'offset') out[f] = cloneJson(v);
+    if (f === 'parts' || f === 'offset' || f === 'cleaningIds') out[f] = cloneJson(v);
     else out[f] = v;
   }
   out.box = cloneBox(r.box);
@@ -695,7 +811,8 @@ export function restoreTextState(page, snap) {
     const cur = currentById.get(s.id);
     const merged = cur || emptyRegionForText(s.id);
     for (const f of TEXT_REGION_FIELDS) {
-      if (f in s) merged[f] = (f === 'parts' || f === 'offset') ? cloneJson(s[f]) : s[f];
+      if (f in s) merged[f] = (f === 'parts' || f === 'offset' || f === 'cleaningIds') ? cloneJson(s[f]) : s[f];
+      else if (['independent', 'confirmedFree', 'cleaningIds', 'source'].includes(f)) delete merged[f];
     }
     merged.box = cloneBox(s.box);
     merged.id = s.id || merged.id;
@@ -720,6 +837,7 @@ function cloneCleaningBoxState(b) {
     cleaningMode: b.cleaningMode,
     settings: { ...b.settings },
     status: b.status,
+    quality: b.quality, approval: b.approval, previousResult: b.previousResult,
     reverted: Boolean(b.reverted),
     pendingApply: Boolean(b.pendingApply),
     reasons: Array.isArray(b.reasons) ? b.reasons.slice() : [],
@@ -762,6 +880,7 @@ export function snapshotCleaningState(page) {
   const key = JSON.stringify({
     boxes: boxes.map((b) => ({
       id: b.id, kind: b.kind, box: b.box, polygon: b.polygon, shapeFrac: b.shapeFrac,
+      quality: b.quality, approval: b.approval, revision: b.result?.revision,
       settings: b.settings, status: b.status, reverted: Boolean(b.reverted), pendingApply: Boolean(b.pendingApply), reasons: b.reasons, cleaningMode: b.cleaningMode,
       legacyRegionId: b.legacyRegionId, legacyCleanId: b.legacyCleanId,
       result: b.result ? {
@@ -797,7 +916,7 @@ export function restoreCleaningState(page, snap) {
       mask: s.mask,
       cleaningMode: s.cleaningMode,
       settings: s.settings,
-      status: s.status,
+      status: s.status, quality: s.quality, approval: s.approval,
       reverted: Boolean(s.reverted),
       pendingApply: Boolean(s.pendingApply),
       result: s.result,
@@ -810,6 +929,7 @@ export function restoreCleaningState(page, snap) {
       glow: s.glow,
       regionKind: s.regionKind,
     });
+    b.previousResult = s.previousResult;
     b.updatedAt = s.updatedAt ?? b.updatedAt;
     if (s._patch && !(s.result && s.result.kind === 'mask' && s.result.patch)) {
       b.result = { ...(b.result || {}), patch: s._patch };

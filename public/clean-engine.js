@@ -4,6 +4,369 @@
    No DOM, no network, no AI call.
    ========================================================= */
 
+// Input polygon is already validated and inset, in local pixel coordinates.
+// A dominant colour alone is insufficient: require an enclosed connected field.
+export function analyzeBoundary(data, w, h, poly) {
+  const n = w * h;
+  if (!n || n > 2000000 || data.length !== n * 4 || !poly || poly.length < 3)
+    return { status: 'invalid', reason: 'invalid-boundary-window' };
+  const geometry = new Uint8Array(n), bins = new Uint32Array(32768);
+  const key = j => ((data[j] >> 3) << 10) | ((data[j+1] >> 3) << 5) | (data[j+2] >> 3);
+  let area = 0, mode = 0;
+  // Even-odd scan conversion at pixel centres (same half-open rule as pointInPolygon).
+  for (let y = 0; y < h; y++) {
+    const py = y+.5, crossings = [];
+    for (let i=0,j=poly.length-1; i<poly.length; j=i++) {
+      const [a,b] = poly[i], [c,d] = poly[j];
+      if ((b>py)!==(d>py)) crossings.push(Math.ceil((c-a)*(py-b)/(d-b)+a-.5));
+    }
+    crossings.sort((a,b)=>a-b);
+    for (let k=1;k<crossings.length;k+=2) {
+      const left = Math.max(0,crossings[k-1]), right = Math.min(w,crossings[k]);
+      if (right>left) geometry.fill(1,y*w+left,y*w+right);
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    if (!geometry[i]) continue;
+    area++;
+    if (data[4*i+3] !== 255) continue;
+    const k = key(4*i);
+    if (++bins[k] > bins[mode]) mode = k;
+  }
+  const result = { status: 'uncertain', geometry, w, h, area };
+  const stop = reason => ({ ...result, reason });
+  if (!area || bins[mode] < area * .25) return stop('unsafe-sampling');
+  const rgb = [mode >> 10, (mode >> 5) & 31, mode & 31].map(v => v * 8 + 4);
+  const labels = new Int32Array(n), queue = new Int32Array(n);
+  const barrier = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const j = i*4;
+    if (data[j+3] !== 255 || Math.max(Math.abs(data[j]-rgb[0]),
+        Math.abs(data[j+1]-rgb[1]), Math.abs(data[j+2]-rgb[2])) > 24) barrier[i] = 1;
+  }
+  function findField(blocked, enclosedOnly = false) {
+    for (let i=0; i<n; i++) labels[i] = blocked[i] ? -1 : 0;
+    let id = 0, best = 0, size = 0, field = 0, leak = false, runnerUp = 0;
+    for (let i=0; i<n; i++) {
+      if (!geometry[i] || labels[i]) continue;
+      labels[i] = ++id;
+      let end = 1, count = 0, open = false;
+      queue[0] = i;
+      const visit = q => {
+        if (labels[q]) return;
+        labels[q] = id;
+        queue[end++] = q;
+      };
+      for (let k=0; k<end; k++) {
+        const p = queue[k], x = p % w;
+        count += geometry[p];
+        if (x) visit(p-1); else open = true;
+        if (x+1 < w) visit(p+1); else open = true;
+        if (p >= w) visit(p-w); else open = true;
+        if (p+w < n) visit(p+w); else open = true;
+      }
+      if (enclosedOnly && open) continue;
+      if (count > size) {
+        runnerUp = size;
+        best = id;
+        size = count;
+        field = end;
+        leak = open;
+      } else runnerUp = Math.max(runnerUp,count);
+    }
+    return { best,size,field,leak,runnerUp };
+  }
+
+  let selected = findField(barrier);
+  if (selected.size < area * .40) return stop('interior-not-found');
+  let bridgeRadius = 0;
+  if (selected.leak) {
+    const previous = selected;
+    const uncertain = { ...stop('boundary-uncertain'), field: previous.field,
+      leakage: true, openField: previous.field > .95*n };
+    // Closing only the analysis barrier can bridge hairline gaps. It cannot
+    // provide evidence for an open page, a crop edge or a missing contour.
+    bridgeRadius = 2;
+    const expanded = dilateMask(barrier,w,h,bridgeRadius);
+    const closed = barrier.slice();
+    for (let y=bridgeRadius; y<h-bridgeRadius; y++) {
+      for (let x=bridgeRadius; x<w-bridgeRadius; x++) {
+        const p = y*w+x;
+        if (!expanded[p] || barrier[p]) continue;
+        let full = true;
+        for (let dy=-bridgeRadius; full && dy<=bridgeRadius; dy++) {
+          for (let dx=-bridgeRadius; dx<=bridgeRadius; dx++) {
+            if (!expanded[p+dy*w+dx]) { full = false; break; }
+          }
+        }
+        if (full) closed[p] = 1;
+      }
+    }
+    selected = findField(closed, true);
+    if (selected.leak || selected.size < area*.40 || selected.runnerUp >= selected.size*.35) {
+      if (uncertain.openField) {
+        // A thin open outline can occupy very few pixels on a white page.
+        // Refuse the unbounded artwork path if a connected stroke spans the
+        // selection in both axes. Compact letter runs remain eligible.
+        let minX = w, maxX = 0, minY = h, maxY = 0;
+        for (const [x,y] of poly) {
+          minX = Math.min(minX,x); maxX = Math.max(maxX,x);
+          minY = Math.min(minY,y); maxY = Math.max(maxY,y);
+        }
+        for (let i=0; i<n && uncertain.openField; i++) {
+          if (!closed[i] || !geometry[i]) continue;
+          let start=0, end=1, left=w, right=0, top=h, bottom=0;
+          queue[0] = i;
+          closed[i] = 0;
+          const visit = q => {
+            if (closed[q]) { closed[q] = 0; queue[end++] = q; }
+          };
+          while (start<end) {
+            const p=queue[start++], x=p%w, y=Math.floor(p/w);
+            left=Math.min(left,x); right=Math.max(right,x);
+            top=Math.min(top,y); bottom=Math.max(bottom,y);
+            if (x>0) visit(p-1);
+            if (x+1<w) visit(p+1);
+            if (p>=w) visit(p-w);
+            if (p+w<n) visit(p+w);
+          }
+          if (right-left >= .60*(maxX-minX) && bottom-top >= .60*(maxY-minY)) {
+            uncertain.openField = false;
+            uncertain.outlineEvidence = true;
+          }
+        }
+      }
+      return { ...uncertain, repairField:selected.field, repairOverlap:selected.size, competingOverlap:selected.runnerUp };
+    }
+  }
+  const {best,size} = selected;
+
+  // Flood the complement from outside with diagonal connectivity. Lines
+  // attached to the contour (including tail strokes) remain exterior.
+  const outside = new Uint8Array(n);
+  let end = 0;
+  function visit(p) {
+    if (outside[p] || labels[p] === best) return;
+    outside[p] = 1;
+    queue[end++] = p;
+  }
+  for (let i = 0; i < n; i++) {
+    if (!(i % w) || i % w === w-1 || i < w || i >= n-w) visit(i);
+  }
+  for (let i = 0; i < end; i++) {
+    const p = queue[i], x = p % w;
+    for (let y = p-w; y <= p+w; y += w) {
+      if (y < 0 || y >= n) continue;
+      visit(y);
+      if (x) visit(y-1);
+      if (x < w-1) visit(y+1);
+    }
+  }
+  if (bridgeRadius) {
+    let contour = 0, inferred = 0;
+    for (let i=w+1; i<n-w-1; i++) {
+      if (!outside[i]) continue;
+      const x = i % w;
+      if ((x && labels[i-1] === best) || (x+1<w && labels[i+1] === best) ||
+          labels[i-w] === best || labels[i+w] === best) {
+        contour++;
+        if (!barrier[i]) inferred++;
+      }
+    }
+    if (!contour || inferred > contour*.20)
+      return { ...stop('boundary-uncertain'), field:selected.field, leakage:true, inferred, contour };
+  }
+  const radius = Math.max(2, Math.min(8, Math.round(Math.sqrt(size) / 40))) + bridgeRadius;
+  // Chessboard distance to exterior in two passes, capped at radius+1.
+  const protectedMask = new Uint8Array(n);
+  for (let i=0;i<n;i++) {
+    if (!outside[i]) protectedMask[i] = 1 + Math.min(radius, protectedMask[i-1],
+      protectedMask[i-w-1], protectedMask[i-w], protectedMask[i-w+1]);
+  }
+  for (let i=n-1;i>=0;i--) {
+    if (!outside[i]) protectedMask[i] = Math.min(protectedMask[i], 1+Math.min(
+      protectedMask[i+1], protectedMask[i+w-1], protectedMask[i+w], protectedMask[i+w+1]));
+  }
+  for (let i=0;i<n;i++) protectedMask[i] = +(protectedMask[i] <= radius);
+  const safe = new Uint8Array(n), candidate = new Uint8Array(n);
+  const color = [0,0,0];
+  let samples = 0;
+  for (let i = 0; i < n; i++) {
+    candidate[i] = geometry[i] && labels[i] !== best ? 1 : 0;
+    if (!geometry[i] || protectedMask[i]) continue;
+    safe[i] = 1;
+    if (labels[i] !== best || key(i*4) !== mode) continue;
+    samples++;
+    for (let c = 0; c < 3; c++) color[c] += data[i*4+c];
+  }
+  // An isolated colour outlier can be compression noise or fine artwork.
+  // Keep it out of both the final mask and the sampling set.
+  for (let i=0;i<n;i++) {
+    if (!safe[i] || !candidate[i]) continue;
+    const x = i % w;
+    let hasSafeNeighbor = false;
+    for (let dy=-1; dy<=1 && !hasSafeNeighbor; dy++) {
+      for (let dx=-1; dx<=1; dx++) {
+        if ((!dx && !dy) || x+dx<0 || x+dx>=w) continue;
+        const j = i+dy*w+dx;
+        if (candidate[j] && safe[j]) { hasSafeNeighbor = true; break; }
+      }
+    }
+    if (!hasSafeNeighbor) {
+      protectedMask[i] = 1;
+      safe[i] = 0;
+    }
+  }
+  if (samples < Math.max(16, area * .15)) return stop('insufficient-safe-interior');
+  return { ...result, status: 'verified', radius, safe, candidate, protectedMask, outside,
+    method: bridgeRadius ? 'bounded-gap' : 'enclosed-field',
+    field: selected.field, color: color.map(v => Math.round(v / samples)), samples };
+}
+
+export function boundaryIndex(g, x, y) {
+  x -= g.x || 0;
+  y -= g.y || 0;
+  return !Number.isInteger(x) || !Number.isInteger(y) ||
+    x < 0 || y < 0 || x >= g.w || y >= g.h ? -1 : y*g.w+x;
+}
+
+// Build a bounded glyph mask for an opaque, verified flat field.
+// Coordinate contract: data and every mask share the analysis ROI stride.
+export function buildGlyphMask(data, boundary, textBox) {
+  const {w,h,safe,outside,protectedMask,candidate,color} = boundary;
+  if (!safe || !color || data.length !== w*h*4) return null;
+  const size = w*h;
+  const strong = new Uint8Array(size);
+  const compatible = new Uint8Array(size);
+  const eligible = new Uint8Array(size);
+  const search = new Uint8Array(size);
+  const reviewSearch = new Uint8Array(size);
+  // The extra ring is read-only. It can flag a stroke clipped by geometry.
+  const reviewPad = 8;
+  const lumaDelta = new Float32Array(size);
+  const count = mask => mask.reduce((sum, value) => sum + value,0);
+  const neighbors = (i, visit) => {
+    const x = i%w, y = Math.floor(i/w);
+    for (let dy=-1;dy<=1;dy++) for (let dx=-1;dx<=1;dx++) {
+      if ((dx||dy) && x+dx>=0 && x+dx<w && y+dy>=0 && y+dy<h) visit(i+dy*w+dx);
+    }
+  };
+  for (let i=0;i<size;i++) {
+    if (protectedMask[i] || outside[i] || data[4*i+3]!==255) continue;
+    const x=i%w+.5, y=Math.floor(i/w)+.5, j=i*4;
+    const inText = !textBox || (x>=textBox.x && x<textBox.x+textBox.w &&
+      y>=textBox.y && y<textBox.y+textBox.h);
+    if (inText) search[i]=1;
+    const inReview = inText || (x>=textBox.x-reviewPad && x<textBox.x+textBox.w+reviewPad &&
+      y>=textBox.y-reviewPad && y<textBox.y+textBox.h+reviewPad);
+    if (inReview) reviewSearch[i]=1;
+    if (!safe[i] && !inReview) continue;
+    const red=color[0]-data[j], green=color[1]-data[j+1], blue=color[2]-data[j+2];
+    const brightness = .2126*red + .7152*green + .0722*blue;
+    const distance = Math.max(Math.abs(red),Math.abs(green),Math.abs(blue));
+    lumaDelta[i]=brightness;
+    if (Math.abs(brightness)>=8) compatible[i]=1;
+    // A chroma-only excursion needs stronger evidence than the JPEG fringe.
+    const coreContrast = Math.abs(brightness)>=16 || distance>=36;
+    if (coreContrast && (candidate[i] || !safe[i])) strong[i]=1;
+  }
+
+  const queue = new Int32Array(size);
+  const seen = new Uint8Array(size);
+  const minBody = Math.max(2,Math.min(6,Math.round(Math.min(textBox?.w||w,textBox?.h||h)/65)));
+  let components=0, corePixels=0;
+  for (let i=0;i<size;i++) {
+    if (!strong[i] || !safe[i] || seen[i]) continue;
+    let end=1;
+    queue[0]=i;
+    seen[i]=1;
+    for (let head=0;head<end;head++) {
+      neighbors(queue[head],j=>{
+        if (strong[j] && safe[j] && !seen[j]) {
+          seen[j]=1;
+          queue[end++]=j;
+        }
+      });
+    }
+    if (end>=minBody) {
+      for (let k=0;k<end;k++) eligible[queue[k]]=1;
+      components++;
+      corePixels+=end;
+    }
+  }
+  const bodyNearby = dilateMask(eligible,w,h,2);
+  for (let i=0;i<size;i++) {
+    if (!eligible[i] && strong[i] && safe[i] && search[i] && bodyNearby[i]) {
+      eligible[i]=1;
+      corePixels++;
+    }
+  }
+  // A tiny punctuation mark that was excluded by the original isolated
+  // candidate guard is still protected. It can be reviewed but not re-opened.
+  const seed = eligible.slice();
+  const weak = new Uint8Array(size);
+  const grow = (from, to) => {
+    for (let i=0;i<size;i++) {
+      if (!from[i]) continue;
+      neighbors(i,j=>{
+        if (eligible[j] || !safe[j] || !search[j] || !compatible[j]) return;
+        if (lumaDelta[i]*lumaDelta[j]<=0 || Math.abs(lumaDelta[j])>Math.abs(lumaDelta[i])+4) return;
+        to[j]=1;
+        weak[j]=1;
+      });
+    }
+  };
+  const fringe = new Uint8Array(size);
+  grow(seed,fringe);
+  const outerFringe = new Uint8Array(size);
+  grow(fringe,outerFringe);
+  const initial = seed.map((value,i)=>value|fringe[i]);
+  const target = initial.map((value,i)=>value|outerFringe[i]);
+
+  const originalResidual = new Uint8Array(size);
+  for (let i=0;i<size;i++) {
+    if (!reviewSearch[i] || safe[i] || !strong[i] || !compatible[i]) continue;
+    neighbors(i,j=>{
+      if (reviewSearch[j] && strong[j] && compatible[j] && lumaDelta[i]*lumaDelta[j]>0)
+        originalResidual[i]=1;
+    });
+  }
+  return {strong,weak,initial,target,originalResidual,components,corePixels,
+    originalGlyphPixels:count(target)+count(originalResidual), initialPixels:count(initial)};
+}
+
+export function inspectGlyphResidual(data, glyph, color) {
+  const residual = new Uint8Array(glyph.target.length);
+  let inside=0, outsideGeometry=0, difference=0, count=0;
+  for (let i=0;i<residual.length;i++) {
+    if (!glyph.target[i] && !glyph.originalResidual[i]) continue;
+    const j=i*4;
+    const distance=Math.max(Math.abs(data[j]-color[0]),Math.abs(data[j+1]-color[1]),
+      Math.abs(data[j+2]-color[2]));
+    if (glyph.target[i]) { difference+=distance; count++; }
+    if (distance<8) continue;
+    residual[i]=1;
+    if (glyph.target[i]) inside++;
+    if (glyph.originalResidual[i]) outsideGeometry++;
+  }
+  return { residual, inside, outsideGeometry, meanDistance: count ? difference/count : 0 };
+}
+
+// The candidate buffer is separate from the initial result. Verification
+// compares both against the same evidence before any second pass can commit.
+export function validateGlyphReclean(initial, candidate, allowed, boundary, before, after) {
+  if (initial.length!==candidate.length || initial.length!==allowed.length*4 ||
+      before.inside<=after.inside || before.outsideGeometry!==after.outsideGeometry ||
+      after.meanDistance>before.meanDistance) return false;
+  for (let i=0;i<allowed.length;i++) {
+    const j=i*4;
+    if (initial[j]===candidate[j] && initial[j+1]===candidate[j+1] &&
+        initial[j+2]===candidate[j+2] && initial[j+3]===candidate[j+3]) continue;
+    if (!allowed[i] || !before.residual[i] || !boundary.safe[i] || boundary.protectedMask[i]) return false;
+  }
+  return true;
+}
+
 const clamp255 = (v) => (v < 0 ? 0 : v > 255 ? 255 : v);
 
 // Bounding box + count of the masked pixels. Lets every algorithm work only
