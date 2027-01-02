@@ -72,23 +72,19 @@ export function dependencies(page, region) {
   return (page.cleaningBoxes || []).filter(b => b.legacyRegionId === region.id).map(b => b.id);
 }
 
-// Regions are the live edit model behind TextBoxes. Require explicit provenance
-// for independent lettering. An unlinked OCR or legacy region fails closed.
+// Regions are the live edit model behind TextBoxes. Cleaning review describes
+// the artwork only. A queued automatic attempt briefly holds its own text.
 export function canRenderTextBox(page, item, enabled = true) {
   if (!enabled || !page?.id || !item?.id) return false;
   const region = page.textBoxes?.includes(item)
     ? page.regions?.find(r => r.id === item.legacyRegionId) : item;
   if (!region || !page.regions?.includes(region) ||
-      region.visible === false || page._maskBusy ||
+      region.visible === false || page._autoCleanPending?.has(region.id) ||
       !(region.translation?.trim() || region.image)) return false;
-  if (region.independent === true && (region.source === 'manual' || region.confirmedFree === true)) return true;
   if (region.source === 'ocr' && region.draftPageId !== page.id) return false;
-  if (!Array.isArray(page.cleaningBoxes)) return false;
-  const ids = dependencies(page, region);
-  return ids.length > 0 && ids.every(id => {
-    const matches = page.cleaningBoxes.filter(b => b.id === id);
-    return matches.length === 1 && approved(page, matches[0]);
-  });
+  const { x, y, w, h } = region.box || {};
+  return [x, y, w, h].every(Number.isFinite) && w > 0 && h > 0 &&
+    x + w > 0 && y + h > 0 && x < page.width && y < page.height;
 }
 
 export function stageDraft(page, regions) {
@@ -96,7 +92,7 @@ export function stageDraft(page, regions) {
     r.source = 'ocr';
     r.ocrStatus = 'detected';
     r.draftPageId = page.id;
-    r.translationStatus = 'draft';
+    r.translationStatus = r.translation?.trim() ? 'translated' : 'untranslated';
     r.independent = false;
     r.confirmedFree = false;
     r.cleaningIds = ['clean-' + r.id];
@@ -732,7 +728,7 @@ const TEXT_REGION_FIELDS = [
   'translation', 'original', 'parts', 'color', 'color2', 'gradientAngle', 'bold', 'italic',
   'align', 'font', 'fontPick', 'fontSize', 'outlineColor', 'glowColor', 'glow', 'angle',
   'size', 'offset', 'opacity', 'rot', 'skewX', 'skewY', 'image', 'visible', 'kind',
-  'lineHeight', 'wrapping', 'autoFit', 'source', 'independent', 'confirmedFree', 'cleaningIds', 'draftPageId', 'ocrStatus', 'translationStatus',
+  'lineHeight', 'wrapping', 'autoFit', 'source', 'independent', 'confirmedFree', 'cleaningIds', 'draftPageId', 'ocrStatus', 'translationStatus', 'ocrBox',
 ];
 
 function cloneTextRegion(r) {

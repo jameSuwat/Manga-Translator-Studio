@@ -1886,23 +1886,26 @@ function chunkToDataUrl(page, chunk) {
 }
 
 function mapRegion(raw, chunk, page) {
-  if (!raw || !Array.isArray(raw.box) || raw.box.length !== 4) return null;
+  if (!raw || !Array.isArray(raw.box) || raw.box.length !== 4 ||
+      !raw.box.every(v => v !== null && v !== '' && Number.isFinite(Number(v)))) return null;
   const num = (v) => (Number.isFinite(+v) ? +v : 0);
   let [x0, y0, x1, y1] = raw.box.map((v) => clamp(num(v), 0, NORM));
   if (x1 < x0) [x0, x1] = [x1, x0];
   if (y1 < y0) [y0, y1] = [y1, y0];
+  if (x0 === x1 || y0 === y1) return null;
   const sx = chunk.w / NORM;
   const sy = chunk.h / NORM;
   const box = {
     x: chunk.x + x0 * sx,
     y: chunk.y + y0 * sy,
-    w: Math.max(4, (x1 - x0) * sx),
-    h: Math.max(4, (y1 - y0) * sy),
+    w: (x1 - x0) * sx,
+    h: (y1 - y0) * sy,
   };
   let shape = null;
   if (Array.isArray(raw.shape) && raw.shape.length >= 3) {
     const pts = raw.shape
-      .filter((p) => Array.isArray(p) && p.length >= 2)
+      .filter((p) => Array.isArray(p) && p.length >= 2 &&
+        p.slice(0, 2).every(v => v !== null && v !== '' && Number.isFinite(Number(v))))
       .map((p) => [chunk.x + clamp(num(p[0]), 0, NORM) * sx, chunk.y + clamp(num(p[1]), 0, NORM) * sy]);
     if (pts.length >= 3) shape = pts;
   }
@@ -1963,6 +1966,7 @@ function mapRegion(raw, chunk, page) {
   return {
     id: uid(),
     box,
+    ocrBox: { ...box },
     shape,
     shapeFrac,
     shapeStyle: 'auto',
@@ -2646,6 +2650,11 @@ function syncCleaningBoxSettings(page) {
 }
 
 function ensureCleaningLayer(page) {
+  if (page?._autoCleanPending) return page.cleaningLayer;
+  return composeCleaningLayer(page).next().value;
+}
+
+function* composeCleaningLayer(page, auto) {
   ensurePageModel(page);
   if (!page || !(page.width > 0) || !(page.height > 0)) return null;
   syncCleaningBoxSettings(page);
@@ -2708,6 +2717,16 @@ function ensureCleaningLayer(page) {
     const b = boxes[i];
     const spec = specs[i];
     if (!spec) continue;
+    const queued = auto && page._autoCleanPending.has(b.legacyRegionId);
+    if (queued) {
+      yield;
+      page._autoCleanPending.delete(b.legacyRegionId);
+      if (auto.cancelled()) {
+        b.pendingApply = true;
+        setCleaningBoxStatus(page, b.id, CLEAN_STATUS.PENDING, { reasons: ['auto-cancelled'] });
+        continue;
+      }
+    }
     if (b.status === CLEAN_STATUS.BLOCKED || b.status === CLEAN_STATUS.ERROR) continue;
     setCleaningBoxStatus(page, b.id, CLEAN_STATUS.PROCESSING, { reasons: [] });
     const before = boxSignature(ctx, spec.box, page.width, page.height);
@@ -2734,7 +2753,7 @@ function ensureCleaningLayer(page) {
     } else {
       // No pixel change = no real result yet. Never report Applied without one.
       setCleaningBoxStatus(page, b.id, CLEAN_STATUS.PENDING, {
-        reasons: [],
+        reasons: queued ? ['no-pixel-change'] : [],
         result: patchResult ? { ...(b.result || {}) } : null,
       });
     }
@@ -3378,7 +3397,7 @@ async function exportLongStrip() {
     toast('ยังไม่มีข้อความที่แปลแล้ว', true);
     return;
   }
-  const warning = warnExport(pages);
+  if (!warnExport(pages)) return;
   jobStart(`กำลังสร้างภาพยาว (${pages.length} หน้า)`);
   try {
     const canvases = [];
@@ -3435,7 +3454,7 @@ async function exportLongStrip() {
     triggerDownload(out.toDataURL('image/png'), `${base}-${state.lang}-long.png`);
     out.width = 0;
     out.height = 0;
-    toast(warning || (scale < 1
+    toast((scale < 1
       ? `รวม ${pages.length} หน้าเป็นภาพยาวแล้ว (ย่อขนาดลงเพื่อให้พอดี)`
       : `รวม ${pages.length} หน้าเป็นภาพยาวแล้ว`));
   } catch (err) {
@@ -4035,6 +4054,7 @@ function stopCleanMode() {
 }
 
 function startCleanDrag(e, page, overlay) {
+  if (page._autoCleanPending) return;
   if (e.button !== undefined && e.button !== 0) return;
   if (e.target && e.target.closest && e.target.closest('.clean-box')) return;
   e.preventDefault();
@@ -4530,6 +4550,9 @@ function reviewLabel(page, b) {
   if (!b) return 'ไม่มีกรอบคลีนที่เชื่อมไว้';
   if (page._maskTarget === b.id) return CLEAN_STATUS_LABEL.processing;
   if (b.reverted) return 'คืนค่าแล้ว';
+  if (page._autoCleanPending?.has(b.legacyRegionId)) return 'กำลังคลีน';
+  if (b.reasons?.includes('auto-cancelled')) return 'ยกเลิกการคลีน';
+  if (b.settings?.place === 'none') return 'ข้ามการคลีน';
   if (b.status === CLEAN_STATUS.ERROR || b.reasons?.includes('no-pixel-change')) return 'คลีนไม่สำเร็จ';
   if (b.status === CLEAN_STATUS.BLOCKED) return 'ไม่ผ่านการตรวจสอบความปลอดภัย';
   if (b.quality === QUALITY.STALE) return 'ต้องตรวจสอบใหม่';
@@ -4574,8 +4597,8 @@ function draftControls(page, r, container) {
   const status = document.createElement('div');
   status.className = 'cb-info';
   const boxes = dependencies(page, r).map(id => page.cleaningBoxes.find(b => b.id === id));
-  status.textContent = r.independent ? 'ข้อความอิสระ' : canRenderTextBox(page, r)
-    ? 'พร้อมจัดข้อความ' : 'ฉบับร่าง · ' + (boxes.map(b => reviewLabel(page,b)).join(' / ') || reviewLabel(page));
+  status.textContent = boxes.filter(Boolean).map(b => reviewLabel(page, b)).join(' / ')
+    || (r.independent ? 'ข้อความอิสระ' : 'ยังไม่ได้คลีน');
   container.append(status);
   for (const b of boxes.filter(Boolean)) {
     const edit = document.createElement('button');
@@ -4658,15 +4681,17 @@ function changeCleaningSettings() {
 }
 
 function warnExport(pages) {
-  if (!state.exportText) return '';
+  if (!state.exportText) return true;
   let count = 0;
   for (const page of pages) {
     ensureCleaningLayer(page);
-    count += page.regions.filter(r => r.visible && hasContent(r) && !canRenderTextBox(page, r)).length;
+    count += page.regions.filter(r => {
+      if (!canRenderTextBox(page, r) || r.independent) return false;
+      const ids = dependencies(page, r);
+      return !ids.length || ids.some(id => !approved(page, page.cleaningBoxes.find(b => b.id === id)));
+    }).length;
   }
-  const warning = count ? 'ละเว้นข้อความที่ยังไม่พร้อม ' + count + ' กล่อง · ส่งออกเฉพาะข้อความที่พร้อม' : '';
-  if (warning) toast(warning);
-  return warning;
+  return !count || window.confirm('มี ' + count + ' กล่องที่ควรตรวจสอบผลคลีน ต้องการส่งออกต่อหรือไม่?');
 }
 
 function updateCleanBoxPanel(page = currentPage()) {
@@ -4751,6 +4776,7 @@ function finishCleanBoxGeometry(page, box, mode) {
 }
 
 function startCleanBoxDrag(e, page, box, el, mode) {
+  if (page._autoCleanPending) return;
   if (e.button !== undefined && e.button !== 0) return;
   e.preventDefault();
   e.stopPropagation();
@@ -4835,6 +4861,7 @@ function startCleanBoxDrag(e, page, box, el, mode) {
 }
 
 function startPolyDrag(e, page, box, vertexEl, index) {
+  if (page._autoCleanPending) return;
   if (e.button !== undefined && e.button !== 0) return;
   e.preventDefault();
   e.stopPropagation();
@@ -4877,6 +4904,7 @@ function startPolyDrag(e, page, box, vertexEl, index) {
 // (absolute page coordinates, shapeFrac dropped, result marked pending Apply).
 // On rejection the previous valid polygon is kept and the reason is shown.
 function commitEditedPolygon(page, box, pts, message) {
+  if (page._autoCleanPending) return false;
   if (!page || !box) return false;
   const v = validateEditedPolygon(pts, page);
   if (!v.ok) {
@@ -5128,6 +5156,7 @@ function togglePolyEdit(page = currentPage()) {
 }
 
 function resetSelectedCleanPoly(page = currentPage(), id = state.selectedCleanId) {
+  if (page?._autoCleanPending) return false;
   const b = (page && page.cleaningBoxes || []).find((x) => x && x.id === id);
   if (!page || !b) return;
   updateCleaningBox(page, b.id, { polygon: null, shapeFrac: null, resetResult: true, reverted: false, pendingApply: true, status: CLEAN_STATUS.PENDING, reasons: ['needs-apply'] });
@@ -5978,6 +6007,7 @@ function mergeNextPage(page) {
     if (!dx && !dy) return;
     r.box.x += dx;
     r.box.y += dy;
+    if (r.ocrBox) r.ocrBox = { ...r.ocrBox, x: r.ocrBox.x + dx, y: r.ocrBox.y + dy };
     if (Array.isArray(r.shape)) r.shape = r.shape.map(([x, y]) => [x + dx, y + dy]);
     if (r._patch && r._patch.box) {
       r._patch.box.x += dx;
@@ -6135,11 +6165,91 @@ async function loadFiles(fileList) {
    Translation
    ========================================================= */
 
+function storeTranslation(page, regions, partial) {
+  const previous = page.regions.filter(r => r.source !== 'manual');
+  const sameRegion = (old, incoming) => {
+    if (!old.original || old.original !== incoming.original) return false;
+    const a = old.ocrBox || old.box;
+    const b = incoming.ocrBox;
+    const w = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+    const h = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+    return w * h / (a.w * a.h + b.w * b.h - w * h) >= 0.7;
+  };
+  const matched = new Set();
+  const fresh = [];
+  const incoming = regions.map(region => {
+    const matches = previous.filter(old => sameRegion(old, region));
+    const old = matches.length === 1 ? matches[0] : null;
+    if (!old || regions.filter(r => sameRegion(old, r)).length !== 1) {
+      fresh.push(region);
+      return region;
+    }
+    matched.add(old.id);
+    if (region.translation) {
+      if (old.translation !== region.translation) old.parts = null;
+      old.translation = region.translation;
+      old.translationStatus = 'translated';
+    }
+    old.ocrBox = region.ocrBox;
+    return old;
+  });
+  page.regions = [...page.regions.filter(r => r.source === 'manual' || partial && !matched.has(r.id)), ...incoming];
+  const ids = new Set(page.regions.map(r => r.id));
+  page.cleaningBoxes = page.cleaningBoxes.filter(b => b.kind !== 'region' || ids.has(b.legacyRegionId));
+  page.textBoxes = page.textBoxes.filter(t => ids.has(t.legacyRegionId));
+  stageDraft(page, fresh);
+  page._cleaningLayerKey = null;
+  const translated = new Set(incoming.filter(r => r.translation?.trim()).map(r => r.id));
+  return page.cleaningBoxes.filter(b => translated.has(b.legacyRegionId) && b.pendingApply &&
+    !b.reverted && b.status === CLEAN_STATUS.PENDING && !b.result && b.settings?.place !== 'none' &&
+    b.box.w >= 6 && b.box.h >= 6 && b.box.x >= 0 && b.box.y >= 0 &&
+    b.box.x + b.box.w <= page.width + 1e-6 && b.box.y + b.box.h <= page.height + 1e-6);
+}
+
+async function cleanAfterTranslation(page, boxes) {
+  if (!boxes.length) return;
+  const cancelled = () => jobCancelled() || !state.pages.includes(page);
+  page._autoCleanPending = new Set(boxes.map(b => b.legacyRegionId));
+  page._maskBusy = true;
+  for (const box of boxes) box.pendingApply = false;
+  if (page.id === state.currentId) {
+    renderOverlays(page);
+    renderBubbleList(page);
+  }
+  try {
+    const total = boxes.length;
+    for (const _ of composeCleaningLayer(page, { cancelled })) {
+      const done = total - page._autoCleanPending.size;
+      if (cancelled()) continue;
+      page.progress = 'กำลังคลีน ' + (done + 1) + '/' + total;
+      jobSet(page.progress + ' · ' + page.name, 50 + done / total * 50);
+      syncEditorMeta(page);
+      if (page.id === state.currentId && done > 0 && state.editorMode === 'text' && !state.showOriginal) {
+        const r = page.regions.find(region => region.id === boxes[done - 1].legacyRegionId);
+        if (canRenderTextBox(page, r) && !els.overlay.querySelector('.bubble[data-id="' + r.id + '"]')) {
+          els.overlay.append(buildBubble(page, r));
+        }
+      }
+      await tick();
+    }
+  } catch {
+    for (const box of boxes) {
+      if (box.status === CLEAN_STATUS.APPLIED) continue;
+      box.pendingApply = true;
+      setCleaningBoxStatus(page, box.id, CLEAN_STATUS.ERROR, { reasons: ['clean-exception'] });
+    }
+    page._cleaningLayerKey = null;
+  } finally {
+    page._autoCleanPending = null;
+    page._maskBusy = false;
+  }
+}
+
 async function translatePage(page) {
-  if (page._maskBusy || page.status === 'translating') return;
+  if (!state.pages.includes(page) || page._maskBusy || page.status === 'translating') return;
   const current = translationGuard(page);
   const ownJob = !state.job;
-  if (ownJob) { state.job = { label: 'กำลังแปล...', pct: 0, cancel: false, ctrl: null }; els.jobBar.hidden = false; }
+  if (ownJob) jobStart('กำลังแปล...');
   page.status = 'translating';
   page.error = null;
   page.progress = '';
@@ -6157,7 +6267,7 @@ async function translatePage(page) {
     for (let i = 0; i < chunks.length; i++) {
       if (jobCancelled()) { cancelled = true; break; }
       const chunk = chunks[i];
-      const pct = ((i + 0.35) / chunks.length) * 100;
+      const pct = ((i + 0.35) / chunks.length) * 50;
       jobSet(`กำลังแปลหน้า ${pageIdx + 1}/${state.pages.length} · ${page.name}`, pct);
       page.progress = chunks.length > 1 ? `กำลังแปล ${i + 1}/${chunks.length}` : 'กำลังแปล...';
       syncEditorMeta(page);
@@ -6193,7 +6303,7 @@ async function translatePage(page) {
         throw new Error(data?.error || `เซิร์ฟเวอร์ตอบกลับ ${res.status}`);
       }
 
-      if (!current() || jobCancelled()) { cancelled = true; break; }
+      if (!current()) { cancelled = true; break; }
       newTerms += mergeTerms(data.terms, state.lang);
       renderMemory();
       renderGlossary();
@@ -6202,33 +6312,23 @@ async function translatePage(page) {
         const r = mapRegion(raw, chunk, page);
         if (!r) continue;
         if (chunk.skipTop && r.box.y + r.box.h / 2 < chunk.y + chunk.skipTop) continue;
-        if (r.box.w < 6 || r.box.h < 6) continue;
         regions.push(r);
       }
-      jobSet(`กำลังแปลหน้า ${pageIdx + 1}/${state.pages.length} · ${page.name}`, ((i + 1) / chunks.length) * 100);
+      jobSet(`กำลังแปลหน้า ${pageIdx + 1}/${state.pages.length} · ${page.name}`, ((i + 1) / chunks.length) * 50);
     }
-    if (!cancelled && !regions.length && page.regions.some(r => r.source !== 'manual')) {
+    if (!cancelled && !regions.some(r => r.translation) && page.regions.some(r => r.source !== 'manual')) {
       throw new Error('ไม่พบคำแปลใหม่ จึงเก็บฉบับร่างเดิมไว้');
     }
-    if (cancelled) {
-      page.status = page.regions.length ? 'done' : 'idle';
-      page.error = null;
-    } else {
-      const manual = page.regions.filter(r => r.source === 'manual');
-      page.regions = [...manual, ...regions];
-      // New translation: rebuild cleaning/text boxes for the new regions while
-      // keeping manual cleaning boxes.
-      page.cleaningBoxes = (page.cleaningBoxes || []).filter((b) => b && b.kind !== 'region');
-      page.textBoxes = page.textBoxes.filter(t => manual.some(r => r.id === t.legacyRegionId));
-      stageDraft(page, regions);
-      ensurePageModel(page);
-      page._cleaningLayerKey = null;
-      page._lastCleanSnapKey = null;
-      page._lastTextKey = null;
-      page.status = 'done';
-      ok = true;
+    cancelled ||= jobCancelled() || !current();
+    if (regions.length && current()) {
+      const fresh = storeTranslation(page, regions, cancelled);
       commitHistory(page);
+      await cleanAfterTranslation(page, fresh);
+      cancelled ||= jobCancelled();
+      commitHistory(page);
+      ok = true;
     }
+    page.status = page.regions.length || !cancelled ? 'done' : 'idle';
   } catch (err) {
     page.status = 'error';
     page.error = err?.message || String(err);
@@ -6243,9 +6343,9 @@ async function translatePage(page) {
       state.showOriginal = false;
       els.showOriginal.checked = false;
     }
-    renderEditor();
+    renderEditor(page.id);
     toggleButtons();
-  } else {
+  } else if (state.pages.includes(page)) {
     refreshSheet(page);
   }
   if (cancelled) {
@@ -6259,7 +6359,7 @@ async function translatePage(page) {
 
 async function retranslateCurrent() {
   const page = currentPage();
-  if (!page || page._maskBusy || page.status === 'translating') return;
+  if (!page || state.job || page._maskBusy || page.status === 'translating') return;
   if (!state.config?.configured) {
     els.setupBanner.hidden = false;
     toast('ยังไม่ได้ใส่ API key — ดูวิธีตั้งค่าด้านบน', true);
@@ -6273,7 +6373,7 @@ async function retranslateCurrent() {
 }
 
 async function translateAll() {
-  if (state.translatingAll) return;
+  if (state.translatingAll || state.job) return;
   if (!state.config?.configured) {
     els.setupBanner.hidden = false;
     toast('ยังไม่ได้ใส่ API key — ดูวิธีตั้งค่าด้านบน', true);
@@ -6299,7 +6399,7 @@ async function translateAll() {
     jobEnd();
   }
   toggleButtons();
-  renderEditor();
+  renderEditor(state.currentId);
   renderCleanPanel();
   toggleButtons();
 }
@@ -6374,12 +6474,12 @@ async function downloadCurrent() {
   const page=currentPage();
   if (!page) return;
   return runExportJob([page],async({alive,lang,text})=>{
-    const warning=warnExport([page]);
+    if (!warnExport([page])) return;
     jobSet('กำลังเข้ารหัสภาพ PNG',50);
     const blob=await encodePagePng(page,text);
     if (!alive()) return;
     downloadBlob(blob,`${safeName(page.name)}-${lang}.png`);
-    toast(warning || 'ส่งออก PNG แล้ว');
+    toast('ส่งออก PNG แล้ว');
   });
 }
 
@@ -6405,7 +6505,7 @@ async function downloadAll() {
     return;
   }
   return runExportJob(pages,async({alive,lang,text})=>{
-    const warning=warnExport(pages);
+    if (!warnExport(pages)) return;
     if (pages.length===1) {
       const page=pages[0];
       const blob=await encodePagePng(page,text);
@@ -6426,7 +6526,7 @@ async function downloadAll() {
     });
     if (!alive()) return;
     downloadBlob(blob,`manga-${lang}-${pages.length}p.zip`);
-    toast(warning || `ส่งออก ${pages.length} หน้าเป็น ZIP แล้ว`);
+    toast(`ส่งออก ${pages.length} หน้าเป็น ZIP แล้ว`);
   });
 }
 
@@ -8225,6 +8325,7 @@ function refreshAfterArt() {
 }
 
 function revertClean(page) {
+  if (page?._autoCleanPending) return;
   if (!page || !Array.isArray(page.cleanHistory) || !page.cleanHistory.length) {
     toast('ไม่มีภาพก่อนคลีนให้คืนค่า', true);
     return;
@@ -8745,12 +8846,20 @@ function bindExtraEvents() {
   window.addEventListener('keyup', (e) => { if (e.code === 'Space') maskEd.spaceDown = false; });
 
   if (els.cleanModeSel) els.cleanModeSel.addEventListener('change', () => {
+    if (state.pages.some(p => p._autoCleanPending)) {
+      els.cleanModeSel.value = state.clean.mode;
+      return;
+    }
     state.clean.mode = els.cleanModeSel.value;
     changeCleaningSettings();
     if (els.maskMode) els.maskMode.value = state.clean.mode;
     toast(`โหมดคลีน: ${CLEAN_MODE_LABELS[state.clean.mode] || state.clean.mode} · กด "เริ่มคลีนหน้าใหม่" เพื่อใช้กับหน้านี้`);
   });
   if (els.cleanStrength) els.cleanStrength.addEventListener('input', () => {
+    if (state.pages.some(p => p._autoCleanPending)) {
+      els.cleanStrength.value = String(state.clean.strength);
+      return;
+    }
     state.clean.strength = clamp(Math.round(Number(els.cleanStrength.value) || 0), 0, 100);
     els.cleanStrengthVal.textContent = String(state.clean.strength);
     changeCleaningSettings();

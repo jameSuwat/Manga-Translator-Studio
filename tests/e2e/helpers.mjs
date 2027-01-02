@@ -15,6 +15,14 @@ export function collectErrors(page) {
 }
 
 export async function boot(page, files = [FIXTURES.page]) {
+  await page.addInitScript(() => {
+    const confirm = window.confirm.bind(window);
+    window.confirm = message => {
+      if (!message.includes('กล่องที่ควรตรวจสอบผลคลีน')) return confirm(message);
+      window.lastExportWarning = message;
+      return window.allowReviewExport !== false;
+    };
+  });
   await page.goto('/');
   await page.evaluate(() => localStorage.clear());
   await page.click('#newProjectBtn');

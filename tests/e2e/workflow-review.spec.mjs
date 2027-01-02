@@ -78,12 +78,11 @@ for (const k of [4,16,14,20]) test('BP browser boundary '+k,async({page})=>{
     };
     await selectPage(1);
     await translate(page);
-    const zip=await JSZip.loadAsync(await download(page,'#downloadAllBtn'));
+    const zip=await JSZip.loadAsync(await download(page,'#downloadAllBtn',false));
     const items=Object.values(zip.files).filter(entry=>entry.name.endsWith('.png'));
     expect(items).toHaveLength(2);
     const pages=await Promise.all(items.map(async item=>PNG.sync.read(await item.async('nodebuffer'))));
-    expect(pages.map(img=>comparePixels(img,expected).changedPixels).sort((a,b)=>a-b)).toEqual([0,1247]);
-    equalPixels(pages.find(img=>img.data.equals(f.data)),f);
+    expect(pages.map(img=>comparePixels(img,expected).changedPixels)).toEqual([0,0]);
     await selectPage(0);
     await page.click('#modeTextBtn');
     await page.click('[data-tab="boxes"]');
@@ -184,7 +183,8 @@ async function translate(page) {
   await Promise.all([page.waitForResponse(r => r.url().endsWith('/api/translate')), page.click('#retranslateBtn')]);
   await page.waitForFunction(() => window.__mts.currentPage().status === 'done');
   await expect(page.locator(draft).first()).toHaveValue('ทดสอบ');
-  await expect(page.locator(overlay)).toHaveCount(0);
+  await page.click('#modeTextBtn');
+  await expect(page.locator(overlay).first()).toHaveText('ทดสอบ');
 }
 
 async function clean(page) {
@@ -200,7 +200,7 @@ async function download(page, selector = '#exportPngBtn', text = true) {
   return fs.readFileSync(await file.path());
 }
 
-async function png(page, name, text = true) {
+async function png(page, name, text = false) {
   const buf = await download(page, '#exportPngBtn', text);
   if (name) {
     fs.mkdirSync(output, { recursive: true });
@@ -232,7 +232,7 @@ async function info(page) {
   });
 }
 
-test('WF-B01 draft, approval, fixed font, revoke, undo/redo, reapply and revert', async ({page}) => {
+test('WF-B01 automatic cleaning, optional approval, fixed font, undo/redo and revert', async ({page}) => {
   // Expose only the existing glyph painter for a separate, explicit expected
   // composite. Neither the production gate nor paintPage chooses its inputs.
   await page.route('**/app.js', async route=>{
@@ -242,11 +242,18 @@ test('WF-B01 draft, approval, fixed font, revoke, undo/redo, reapply and revert'
   });
   const { errors, api } = await setup(page);
   await translate(page);
-  expect((await info(page)).status).toBe('pending');
-  equalPixels(await png(page, 'pending'), PNG.sync.read(fs.readFileSync(FIXTURES.page)));
-  await expect(page.locator('#toast')).toContainText('1 กล่อง');
+  expect(await info(page)).toMatchObject({ status:'applied', quality:'needs-review', approval:null });
+  const firstText = await png(page, 'unapproved-text', true);
+  expect(await page.evaluate(() => window.lastExportWarning)).toContain('1 กล่อง');
+  expect(comparePixels(firstText, cleanFixture()).changedPixels).toBeGreaterThan(0);
   await page.locator(draft).fill('ข้อความ');
-  await clean(page);
+  await page.locator('.review-link').first().click();
+  await page.click('#cleanUndoBtn');
+  equalPixels(await png(page, 'automatic-undo'), PNG.sync.read(fs.readFileSync(FIXTURES.page)));
+  await page.click('#modeTextBtn');
+  await expect(page.locator(overlay)).toHaveText('ข้อความ');
+  await page.locator('.review-link').first().click();
+  await page.click('#cleanRedoBtn');
   expect(await info(page)).toMatchObject({ status:'applied', quality:'needs-review', text:'ข้อความ' });
   const expected = cleanFixture();
   equalPixels(await png(page, 'review'), expected);
@@ -263,7 +270,7 @@ test('WF-B01 draft, approval, fixed font, revoke, undo/redo, reapply and revert'
   await page.locator(draft).fill('ข้อความ');
   await page.waitForTimeout(750);
   expect(await page.evaluate(() => window.layerBefore === window.__mts.currentPage().cleaningLayer)).toBe(true);
-  const marked = await png(page, 'approved');
+  const marked = await png(page, 'approved', true);
   expect(comparePixels(marked, expected).changedPixels).toBeGreaterThan(0);
   const reference = await page.evaluate(async src => {
     const c=document.createElement('canvas'), img=new Image();
@@ -308,7 +315,7 @@ test('WF-B02 two owners, error state injection, explicit free text, mixed ZIP', 
   await clean(page);
   await page.click('#approveClean');
   await page.click('#modeTextBtn');
-  await expect(page.locator(overlay)).toHaveCount(1);
+  await expect(page.locator(overlay)).toHaveCount(2);
   await page.evaluate(() => {
     const b = window.__mts.currentPage().cleaningBoxes[1];
     b.status = 'error';
@@ -317,12 +324,12 @@ test('WF-B02 two owners, error state injection, explicit free text, mixed ZIP', 
   });
   await page.click('#modeCleanBtn');
   await page.click('#modeTextBtn');
-  await expect(page.locator(overlay)).toHaveCount(1);
+  await expect(page.locator(overlay)).toHaveCount(2);
   await expect(page.locator('.bl-item').last()).toContainText('คลีนไม่สำเร็จ');
-  const first = await png(page);
+  const first = await png(page, null, true);
   await page.locator('.page-sheet').nth(1).locator('canvas').click({position:{x:20,y:20},force:true});
   await addTextBox(page,'เครดิต');
-  const second = await png(page);
+  const second = await png(page, null, true);
   expect(comparePixels(second,PNG.sync.read(fs.readFileSync(FIXTURES.alt))).changedPixels).toBeGreaterThan(0);
   const zip = await JSZip.loadAsync(await download(page,'#downloadAllBtn'));
   const files = Object.values(zip.files).filter(f=>f.name.endsWith('.png'));
@@ -347,8 +354,10 @@ test('WF-B04 error, rollback, geometry invalidation, confirmed exemption', async
       return fill.apply(this,args);
     };
   });
+  await page.locator('.review-link').first().click();
+  await page.click('#revertSelectedCleanBtn');
   await failNextFill();
-  await clean(page);
+  await page.click('#applySelectedCleanBtn');
   expect((await info(page)).status).toBe('error');
   await expect(page.locator('#approveClean')).toBeDisabled();
   equalPixels(await png(page),PNG.sync.read(fs.readFileSync(FIXTURES.page)));
@@ -362,15 +371,15 @@ test('WF-B04 error, rollback, geometry invalidation, confirmed exemption', async
   expect(await info(page)).toMatchObject({quality:'stale',status:'pending',approval:null});
   await expect(page.locator('#approveClean')).toBeDisabled();
   await page.click('#modeTextBtn');
-  await expect(page.locator(overlay)).toHaveCount(0);
+  await expect(page.locator(overlay)).toHaveText('ทดสอบ');
   page.once('dialog', d => d.dismiss());
   await page.click('.independent-text');
-  await expect(page.locator(overlay)).toHaveCount(0);
+  await expect(page.locator(overlay)).toHaveText('ทดสอบ');
   page.once('dialog', d => d.accept());
   await page.click('.independent-text');
   await expect(page.locator(overlay)).toHaveText('ทดสอบ');
   await page.click('#undoBtn');
-  await expect(page.locator(overlay)).toHaveCount(0);
+  await expect(page.locator(overlay)).toHaveText('ทดสอบ');
   expect(errors).toEqual([]);
 });
 
@@ -388,7 +397,7 @@ test('WF-B05 review invalidation after settings, batch and pending export', asyn
   expect((await info(page)).approval).toBeNull();
   equalPixels(await png(page),cleanFixture());
   await page.click('#modeTextBtn');
-  await expect(page.locator(overlay)).toHaveCount(0);
+  await expect(page.locator(overlay)).toHaveCount(1);
   expect(errors).toEqual([]);
 });
 
@@ -401,7 +410,7 @@ test('WF-B03 late mock response cannot overwrite edited draft', async ({page}) =
   try { await page.locator(draft).fill('ฉบับล่าสุด'); } finally { release(); }
   await page.waitForFunction(()=>window.__mts.currentPage().status !== 'translating');
   expect((await info(page)).text).toBe('ฉบับล่าสุด');
-  await expect(page.locator(overlay)).toHaveCount(0);
+  await expect(page.locator(overlay)).toHaveText('ฉบับล่าสุด');
   expect(errors).toEqual([]);
 });
 
@@ -409,11 +418,11 @@ test('WF-B06 explicit caption dependency and invalidation across modes', async (
   const {errors}=await setup(page);
   await translate(page);
   await addTextBox(page,'หมายเหตุ');
-  await expect(page.locator(overlay)).toHaveCount(1);
+  await expect(page.locator(overlay)).toHaveCount(2);
   const link = page.locator('.bl-item details');
   await link.locator('summary').click();
   await link.locator('input').check();
-  await expect(page.locator(overlay)).toHaveCount(0);
+  await expect(page.locator(overlay)).toHaveCount(2);
   await clean(page);
   await page.click('#approveClean');
   await page.click('#modeTextBtn');
@@ -421,13 +430,98 @@ test('WF-B06 explicit caption dependency and invalidation across modes', async (
   await page.locator('.review-link').first().click();
   await page.click('#revertSelectedCleanBtn');
   await page.click('#modeTextBtn');
-  await expect(page.locator(overlay)).toHaveCount(0);
+  await expect(page.locator(overlay)).toHaveCount(2);
   await expect(page.locator(draft).last()).toHaveValue('หมายเหตุ');
   expect(errors).toEqual([]);
 });
 
-function annotation(name) {
-  const {region:r} = read(manual).find(t=>t.name===name);
+test('WF-B07 automatic batch preserves page identity, typography and export choice', async ({page}) => {
+  const blocked = { ...sample, original:'別', translation:'กล่องสอง', box:[700,550,950,800], shape:null };
+  const {api,errors} = await setup(page,[FIXTURES.page,FIXTURES.alt,FIXTURES.page].map((file,i) => ({
+    name:'page-' + i + '.png', mimeType:'image/png', buffer:fs.readFileSync(file),
+  })));
+  api.regions = [sample, blocked];
+  await page.click('#translateAllBtn');
+  await page.waitForFunction(() => window.__mts.state.pages.every(p => p.status === 'done') &&
+    !window.__mts.state.translatingAll);
+  expect(api.count).toBe(3);
+  const pages = await page.evaluate(() => __mts.state.pages.map(p => ({
+    ids:p.textBoxes.map(t => t.id),
+    owners:p.regions.map(r => r.draftPageId),
+    pageId:p.id,
+    boxes:p.cleaningBoxes.map(b => ({status:b.status, approval:b.approval})),
+  })));
+  expect(new Set(pages.flatMap(p => p.ids)).size).toBe(6);
+  for (const p of pages) {
+    expect(p.owners).toEqual([p.pageId,p.pageId]);
+    expect(p.boxes).toHaveLength(2);
+    expect(p.boxes.every(b => b.approval === null)).toBe(true);
+  }
+  expect(pages[0].boxes.map(b => b.status)).toEqual(['applied','blocked']);
+  await expect(page.locator(overlay)).toHaveText(['ทดสอบ','กล่องสอง']);
+
+  await page.evaluate(() => { window.allowReviewExport = false; });
+  const downloads = [];
+  page.on('download', file => downloads.push(file));
+  await page.click('#downloadPageBtn');
+  await page.click('#exportPngBtn');
+  await expect(page.locator('#jobBar')).toBeHidden();
+  expect(await page.evaluate(() => window.lastExportWarning)).toContain('2 กล่อง');
+  expect(downloads).toHaveLength(0);
+  await page.evaluate(() => { window.allowReviewExport = true; });
+  const withText = await png(page,null,true);
+  const cleanOnly = await png(page);
+  expect(comparePixels(withText,cleanOnly).changedPixels).toBeGreaterThan(0);
+  const zip = await JSZip.loadAsync(await download(page,'#downloadAllBtn',true));
+  const pngs = Object.values(zip.files).filter(f => f.name.endsWith('.png'));
+  expect(pngs).toHaveLength(3);
+  equalPixels(PNG.sync.read(await pngs[0].async('nodebuffer')),withText);
+
+  await page.locator('.bubble').first().click();
+  await page.locator('#bubbleFontSize').evaluate(el => {
+    el.value = '28';
+    el.dispatchEvent(new Event('input', {bubbles:true}));
+  });
+  const typography = () => page.evaluate(() => {
+    const p = __mts.currentPage();
+    const r = p.regions[0];
+    return {id:p.textBoxes[0].id, fontSize:r.fontSize, font:r.font, box:r.box, rot:r.rot};
+  });
+  const before = await typography();
+  api.regions = [{...sample, translation:'คำใหม่'},blocked];
+  await Promise.all([page.waitForResponse(r => r.url().endsWith('/api/translate')),page.click('#retranslateBtn')]);
+  await expect(page.locator(overlay).first()).toHaveText('คำใหม่');
+  expect(await typography()).toEqual(before);
+  expect(errors).toEqual([]);
+});
+
+test('WF-B08 cancelling automatic cleaning retains received text and stops the next page', async ({page}) => {
+  const {api,errors}=await setup(page,[FIXTURES.page,FIXTURES.alt]);
+  api.regions=[sample,{...sample,original:'別',translation:'กล่องสอง',box:[700,550,950,800],shape:null}];
+  await page.evaluate(() => {
+    const label=document.querySelector('#jobLabel');
+    const observer=new MutationObserver(() => {
+      if (!label.textContent.includes('กำลังคลีน 2/2')) return;
+      observer.disconnect();
+      document.querySelector('#jobCancelBtn').click();
+    });
+    observer.observe(label,{childList:true});
+  });
+  await page.click('#translateAllBtn');
+  await expect(page.locator('#jobBar')).toBeHidden();
+  await expect(page.locator(overlay)).toHaveText(['ทดสอบ','กล่องสอง']);
+  expect(await page.evaluate(() => __mts.state.pages.map(p => p.status))).toEqual(['done','idle']);
+  expect(await page.evaluate(() => __mts.currentPage().cleaningBoxes.map(b=>[b.status,b.reasons]))).toEqual([
+    ['applied',[]],['pending',['auto-cancelled']],
+  ]);
+  expect(api.count).toBe(1);
+  await expect(page.locator('#translateAllBtn')).toBeEnabled();
+  await expect(page.locator('#retranslateBtn')).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+function annotation(name, file = manual) {
+  const {region:r} = read(file).find(t=>t.name===name);
   const {x,y,w,h}=r.box;
   const norm=([a,b])=>[a*1000/970,b*1000/1724];
   return {...sample, box:[...norm([x,y]),...norm([x+w,y+h])],shape:r.shape.map(norm),glow:r.glow,color:r.color};
@@ -531,7 +625,7 @@ test.describe('Local dataset only',()=>{
     equalPixels(await png(page),composite);
     equalPixels(PNG.sync.read(await download(page,'#originalExport')),original);
     await page.click('#modeTextBtn');
-    await expect(page.locator(overlay)).toHaveCount(0);
+    await expect(page.locator(overlay)).toHaveText('ทดสอบ');
     await expect(page.locator(draft)).toHaveValue('ทดสอบ');
     expect(errors).toEqual([]);
   });
@@ -544,7 +638,7 @@ test.describe('Local dataset only',()=>{
       const original=PNG.sync.read(await download(page,'#originalExport'));
       expect([original.width,original.height]).toEqual([970,1724]);
       await translate(page);
-      equalPixels(await png(page),original);
+      expect((await info(page)).status).toBe(name === 'book' ? 'blocked' : 'applied');
       const start=Date.now();
       await clean(page);
       const b=await info(page);
@@ -575,7 +669,7 @@ test.describe('Local dataset only',()=>{
           await page.click('#approveClean');
           await page.click('#modeTextBtn');
           await expect(page.locator(overlay)).toHaveText('ทดสอบ');
-          expect(comparePixels(await png(page,'fill-typeset'),composite).changedPixels).toBeGreaterThan(0);
+          expect(comparePixels(await png(page,'fill-typeset',true),composite).changedPixels).toBeGreaterThan(0);
           await page.click('.review-link');
           await page.click('#revertSelectedCleanBtn');
           equalPixels(await png(page),original);
@@ -586,7 +680,7 @@ test.describe('Local dataset only',()=>{
         }
       }
       await page.click('#modeTextBtn');
-      await expect(page.locator(overlay)).toHaveCount(0);
+      await expect(page.locator(overlay)).toHaveText('ทดสอบ');
       await expect(page.locator(draft)).toHaveValue('ทดสอบ');
       equalPixels(PNG.sync.read(await download(page,'#originalExport')),original);
       expect(fileFor(id)).toBe(f);
@@ -594,14 +688,43 @@ test.describe('Local dataset only',()=>{
     });
   }
 
-  test('WF-SMOKE-01 coloured, irregular, small and outside text stay drafts',async({page})=>{
+  test('R-32 to R-35 keep the source pixels when automatic cleaning is blocked', async ({page}) => {
+    const ids = ['R-32','R-33','R-34','R-35'];
+    const {api,errors} = await setup(page, ids.map(fileFor));
+    for (const [i,id] of ids.entries()) {
+      await page.locator('.page-sheet').nth(i).locator('canvas').click({position:{x:10,y:10},force:true});
+      await page.waitForFunction(n => __mts.currentPage() === __mts.state.pages[n],i);
+      api.regions = [annotation(id, path.join(root,'diag-5224','annotations.json'))];
+      await translate(page);
+      expect(await info(page)).toMatchObject({status:'blocked', approval:null});
+      const original = PNG.sync.read(await download(page,'#originalExport'));
+      equalPixels(await png(page),original);
+      expect(comparePixels(await png(page,null,true),original).changedPixels).toBeGreaterThan(0);
+    }
+    expect(errors).toEqual([]);
+  });
+
+  test('WF-SMOKE-01 coloured, irregular, small and outside text render after safe processing',async({page})=>{
     const ids=['R-07','R-19','R-20','R-29','R-30'];
     const {errors}=await setup(page,ids.map(id=>({name:path.basename(fileFor(id)),mimeType:'image/jpeg',buffer:fs.readFileSync(fileFor(id))})));
     for(let i=0;i<ids.length;i++){
       await page.locator('.page-sheet').nth(i).locator('canvas').click({position:{x:10,y:10},force:true});
       await page.waitForFunction(i=>window.__mts.currentPage()===window.__mts.state.pages[i],i);
       await translate(page);
-      equalPixels(await png(page),PNG.sync.read(await download(page,'#originalExport')));
+      const before = PNG.sync.read(await download(page,'#originalExport'));
+      const after = await png(page);
+      const state = await info(page);
+      expect(state.approval).toBeNull();
+      if (state.status !== 'applied') {
+        equalPixels(after,before);
+      } else {
+        const [x0,y0,x1,y1] = sample.box.map((v,j) => v * (j % 2 ? before.height : before.width) / 1000);
+        for (let y=0;y<before.height;y++) for (let x=0;x<before.width;x++) {
+          if (x >= Math.floor(x0) && x < Math.ceil(x1) && y >= Math.floor(y0) && y < Math.ceil(y1)) continue;
+          const offset=(y*before.width+x)*4;
+          if (before.data.readUInt32LE(offset)!==after.data.readUInt32LE(offset)) throw Error('outside mock OCR polygon');
+        }
+      }
     }
     ids.forEach(fileFor);
     expect(errors).toEqual([]);
