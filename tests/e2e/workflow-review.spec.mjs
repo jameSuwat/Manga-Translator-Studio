@@ -664,15 +664,18 @@ test('P25 keeps translation ownership on reordered OCR and exports only diagnost
     await page.waitForFunction(()=>__mts.currentPage().status === 'done');
   };
   await run();
-  await expect(page.locator(overlay)).toHaveText([first.translation,second.translation]);
+  await expect(page.locator(overlay)).toHaveText([second.translation]);
+  await expect(page.locator(draft).first()).toHaveValue(first.translation);
   const idByX = () => page.evaluate(() => Object.fromEntries(__mts.currentPage().regions.map(r=>[r.ocrBox.x,r.id])));
   const ids=await idByX();
   await expect(page.locator('.bl-item').first()).toContainText('กรอบ OCR ไม่ตรงกับเส้นขอบ');
-  expect(await page.evaluate(() => __mts.currentPage().cleaningBoxes[0].polygon)).toBeNull();
+  expect(await page.evaluate(() => __mts.currentPage().cleaningBoxes
+    .some(b=>b.legacyRegionId===__mts.currentPage().regions[0].id))).toBe(false);
   equalPixels(await png(page),PNG.sync.read(fs.readFileSync(FIXTURES.page)));
   api.regions=[{...second, translation:'สองใหม่'},{...first, translation:'หนึ่งใหม่'}];
   await run();
-  await expect(page.locator(overlay)).toHaveText(['สองใหม่','หนึ่งใหม่']);
+  await expect(page.locator(overlay)).toHaveText(['สองใหม่']);
+  await expect(page.locator(draft).last()).toHaveValue('หนึ่งใหม่');
   expect(await idByX()).toEqual(ids);
   await page.evaluate(() => { __mts.state.tempApiKey = 'secret-test-value-for-export'; });
   const data=(await download(page,'#exportDiagnosticsBtn')).toString();
@@ -683,9 +686,28 @@ test('P25 keeps translation ownership on reordered OCR and exports only diagnost
     expect.objectContaining({regionId:ids[280],rawOcrGeometry:second.box,
       mapping:expect.objectContaining({hasTranslation:true}),slice:expect.objectContaining({y:0,w:400,h:300})}),
     expect.objectContaining({regionId:ids[64],rawOcrGeometry:first.box,
-      mapping:expect.objectContaining({issue:'outline-ocr-disjoint'}),layoutStatus:'needs-layout-review',
+      mapping:expect.objectContaining({issue:'outline-ocr-disjoint'}),layoutStatus:'needs-geometry-review',
       wrappedLines:expect.any(Array),textBounds:expect.objectContaining({x:expect.any(Number)})}),
   ]);
+  expect(diagnostic.schemaVersion).toBe(2);
+  expect(diagnostic.pages[0].regions.every(r=>!('ocrText' in r))).toBe(true);
+  await page.evaluate(() => {
+    __mts.currentPage().regions[0].original = 'OCR secret-test-value-for-export data:image/png;base64,AAAA';
+  });
+  await page.click('#downloadPageBtn');
+  await page.locator('#diagnosticIncludeText').check();
+  const [withText] = await Promise.all([page.waitForEvent('download'), page.click('#exportDiagnosticsBtn')]);
+  const optedIn = fs.readFileSync(await withText.path(), 'utf8');
+  expect(optedIn).not.toMatch(/secret-test-value-for-export|data:image/i);
+  expect(JSON.parse(optedIn).pages[0].regions[0]).toMatchObject({ocrText:'OCR [REDACTED] [REDACTED]',translation:'สองใหม่'});
+  await page.locator('.geometry-place').click();
+  const surface=await page.locator('.page-sheet.active .overlay').boundingBox();
+  await page.mouse.move(surface.x+surface.width*.25,surface.y+surface.height*.25);
+  await page.mouse.down();
+  await page.mouse.move(surface.x+surface.width*.55,surface.y+surface.height*.45,{steps:5});
+  await page.mouse.up();
+  await expect(page.locator(overlay)).toHaveText(['สองใหม่','หนึ่งใหม่']);
+  expect(await idByX()).toEqual(ids);
   expect(errors).toEqual([]);
 });
 

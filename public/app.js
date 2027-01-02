@@ -1,3 +1,4 @@
+import { readProviderGeometry, mapOcrGeometry } from './ocr-geometry.js';
 import { peelFill, fillInpaint, dilateMask, euclidColor, adaptiveTolerance, ringMedianColor, analyzeRing,
   CLEAN_SAFETY, validateCleaningPolygon, insetPolygon, clipMaskToPolygon, checkMaskCoverage, polygonArea, polygonsOverlap,
   polygonSelfIntersects, analyzeBoundary, boundaryIndex, buildGlyphMask, inspectGlyphResidual, validateGlyphReclean } from './clean-engine.js';
@@ -7,7 +8,7 @@ import { QUALITY, approved, canRenderTextBox, dependencies, geometryKey, invalid
   snapshotTextState, restoreTextState, snapshotCleaningState, restoreCleaningState,
   historyPush, historyUndo, historyRedo, historyCanUndo, historyCanRedo,
   sanitizeGeometry, sanitizePolygon, syncTextBoxesFromRegions,
-  sanitizeLineHeight, sanitizeWrapping, sanitizeFontSize, LINE_HEIGHT, AUTO_FIT_LIMITS, TEXT_WRAPPING } from './page-model.js';
+  sanitizeLineHeight, sanitizeWrapping, sanitizeFontSize, geometryNeedsReview, LINE_HEIGHT, AUTO_FIT_LIMITS, TEXT_WRAPPING } from './page-model.js';
 
 const FONT_STACK = '"Noto Sans Thai", "Leelawadee UI", "Sarabun", "Segoe UI", Tahoma, sans-serif';
 const FONT_STACKS = {
@@ -20,7 +21,6 @@ const LINE_H = 1.3;
 // Extra room (in em) above the first line for Thai top vowels and tone marks
 // (ิ ี ึ ื ั ่ ้ ๊ ๋ ำ), which rise above the normal line box.
 const TOP_MARK = 0.3;
-const NORM = 1000;
 const LANG_TAG = { th: 'th', en: 'en', ja: 'ja', zh: 'zh', ko: 'ko' };
 const TERM_TYPES = {
   character: 'ตัวละคร',
@@ -1883,13 +1883,16 @@ function planChunks(page) {
 
 // JPEG data URL kept under `maxChars` so the request stays inside the Vercel
 // Function body limit (about 4.5 MB). Quality drops first, then the size.
-function jpegUnderLimit(canvas, maxChars = 3200000) {
+function jpegUnderLimit(canvas, maxChars = 3200000, dimensions = null) {
   let c = canvas;
   let url = '';
   for (let attempt = 0; attempt < 6; attempt++) {
     for (let q = 0.9; q >= 0.55; q -= 0.1) {
       url = c.toDataURL('image/jpeg', q);
-      if (url.length <= maxChars) return url;
+      if (dimensions) Object.assign(dimensions,{w:c.width,h:c.height});
+      if (url.length <= maxChars) {
+        return url;
+      }
     }
     const nc = document.createElement('canvas');
     nc.width = Math.max(1, Math.round(c.width * 0.8));
@@ -1912,50 +1915,34 @@ function chunkToDataUrl(page, chunk) {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, c.width, c.height);
   ctx.drawImage(page.img, chunk.x, chunk.y, chunk.w, chunk.h, 0, 0, c.width, c.height);
-  return jpegUnderLimit(c);
+  chunk.ocrImage = {};
+  return jpegUnderLimit(c,3200000,chunk.ocrImage);
 }
 
 function mapRegion(raw, chunk, page) {
-  if (!raw || !Array.isArray(raw.box) || raw.box.length !== 4 ||
-      !raw.box.every(v => v !== null && v !== '' && Number.isFinite(Number(v)))) return null;
-  const num = (v) => (Number.isFinite(+v) ? +v : 0);
-  let [x0, y0, x1, y1] = raw.box.map((v) => clamp(num(v), 0, NORM));
-  if (x1 < x0) [x0, x1] = [x1, x0];
-  if (y1 < y0) [y0, y1] = [y1, y0];
-  if (x0 === x1 || y0 === y1) return null;
-  const sx = chunk.w / NORM;
-  const sy = chunk.h / NORM;
-  const box = {
-    x: chunk.x + x0 * sx,
-    y: chunk.y + y0 * sy,
-    w: (x1 - x0) * sx,
-    h: (y1 - y0) * sy,
-  };
-  const ocrBox = { ...box };
+  if (!raw || typeof raw !== 'object') return null;
+  const num = v => Number.isFinite(+v) ? +v : 0;
+  const coordinateInput = raw.coordinateInput || readProviderGeometry(raw);
+  const geometry = mapOcrGeometry(coordinateInput, chunk, page, {
+    isPolygonValid: p => polygonArea(p) >= 4 && !polygonSelfIntersects(p),
+    verifyAlternative: (box, shape) => {
+      if (raw.glow || ['sfx','sign'].includes(raw.kind)) return false;
+      const candidate = {box,shape,kind:raw.kind};
+      const safety = evaluateCleanSafety(candidate,page.width,page.height);
+      return boundaryFor(getSrcCanvas(page),candidate,safety).status === 'verified';
+    },
+  });
+  const box = geometry.box ? {...geometry.box} : {x:0,y:0,w:0,h:0};
+  const ocrBox = {...box};
+  const usable = geometry.status === 'verified' || geometry.status === 'corrected';
   const ocrSource = {
-    pageId: page.id,
-    slice: { index: chunk.index, x: chunk.x, y: chunk.y, w: chunk.w, h: chunk.h },
-    inputBox: raw.box.map(Number),
+    pageId: page.id, slice: { index: chunk.index, x: chunk.x, y: chunk.y, w: chunk.w, h: chunk.h },
+    inputBox: coordinateInput.rawBox, rawPolygon: coordinateInput.rawPolygon,
+    order: coordinateInput.order, units: coordinateInput.units, ocrImage:chunk.ocrImage ?? null,
   };
-  let shape = null;
-  let mappingIssue = null;
-  if (Array.isArray(raw.shape) && raw.shape.length >= 3) {
-    const pts = raw.shape
-      .filter((p) => Array.isArray(p) && p.length >= 2 &&
-        p.slice(0, 2).every(v => v !== null && v !== '' && Number.isFinite(Number(v))))
-      .map((p) => [chunk.x + clamp(num(p[0]), 0, NORM) * sx, chunk.y + clamp(num(p[1]), 0, NORM) * sy]);
-    if (pts.length >= 3) {
-      const associated = pointInPoly(...boxCenter(ocrBox), pts) ||
-        [[box.x,box.y],[box.x+box.w,box.y],[box.x+box.w,box.y+box.h],[box.x,box.y+box.h]]
-          .some(p => pointInPoly(...p, pts)) ||
-        pts.some(([x,y]) => x >= box.x && x <= box.x+box.w && y >= box.y && y <= box.y+box.h);
-      if (associated) shape = pts;
-      else mappingIssue = 'outline-ocr-disjoint';
-    }
-  }
-  // The box and the outline must describe the same bubble. When the model's
-  // box sits far from its own outline, trust the outline and take its bounds
-  // as the box, so text and clean stay on the bubble.
+  const shape = usable ? geometry.polygon : null;
+  const mappingIssue = usable ? null : geometry.reasons[0];
+  // Refine the box with the outline after the adapter validates their relationship.
   if (shape) {
     const xs = shape.map((p) => p[0]);
     const ys = shape.map((p) => p[1]);
@@ -1985,7 +1972,7 @@ function mapRegion(raw, chunk, page) {
   // bubble outline; that matches the page better than the model's colour guess.
   const sampled = shape && shape.length >= 3 ? autoBg(page, box, shape) : null;
   if (sampled) fill = sampled.hex;
-  if (!fill) fill = autoBg(page, box).hex;
+  if (!fill) fill = usable ? autoBg(page, box).hex : '#ffffff';
   const artBg = Boolean(sampled && !sampled.uniform);
   if (state.style.boxTouched) fill = state.style.boxColor;
   const ink = state.style.colorTouched ? state.style.textColor : (parseHex(raw.color) || (luminance(fill) < 0.45 ? '#ffffff' : '#141414'));
@@ -2013,6 +2000,7 @@ function mapRegion(raw, chunk, page) {
     ocrBox,
     ocrSource,
     mappingIssue,
+    geometry,
     shape,
     shapeFrac,
     shapeStyle: 'auto',
@@ -4271,6 +4259,7 @@ function setPickTextMode(on) {
 }
 
 function stopPickTextMode() {
+  state.geometryPlacement = null;
   if (!state.pickTextMode) return;
   state.pickTextMode = false;
   if (els.pickTextBtn) els.pickTextBtn.classList.remove('active');
@@ -4356,42 +4345,27 @@ async function translatePickedBox(page, box) {
   if (!current() || currentPage() !== page) return;
   const added = mergeTerms(data?.terms, state.lang);
   if (added) { renderMemory(); renderGlossary(); }
-  const list = (data?.regions || []).filter((r) => String(r.translation || '').trim());
+  const list = (data?.regions || []).filter(r => String(r.translation || '').trim());
+  const cr = {index:0,...cropRectFor(page,box)};
   let best = null;
   for (const raw of list) {
-    const area = Math.abs((raw.box[2] - raw.box[0]) * (raw.box[3] - raw.box[1]));
-    if (!best || area > best.area) best = { raw, area };
+    const input = raw.coordinateInput || readProviderGeometry(raw);
+    const geometry = mapOcrGeometry(input,cr,page,{
+      isPolygonValid: p => polygonArea(p) >= 4 && !polygonSelfIntersects(p),
+    });
+    const area = geometry.selected ? geometry.box.w * geometry.box.h : 0;
+    if (!best || area > best.area) best = {raw,input,geometry,area};
   }
   if (!best) {
     toast('AI อ่านข้อความในกรอบนี้ไม่พบ ลองลากกรอบให้ชิดข้อความมากขึ้น', true);
     return;
   }
-  const raw = best.raw;
-  // Map the outline the AI found back into page coordinates (the crop has
-  // padding around the drawn box), so clean/inpaint follows the text itself.
-  const cr = cropRectFor(page, box);
-  const num2 = (v) => (Number.isFinite(+v) ? +v : 0);
-  const ocrBox = { ...box };
-  const ocrSource = {
-    pageId: page.id,
-    slice: { index: chunk.index, x: chunk.x, y: chunk.y, w: chunk.w, h: chunk.h },
-    inputBox: raw.box.map(Number),
-  };
-  let shape = null;
-  let mappingIssue = null;
-  if (Array.isArray(raw.shape) && raw.shape.length >= 3) {
-    const pts = raw.shape
-      .filter((p) => Array.isArray(p) && p.length >= 2)
-      .map((p) => [cr.x + clamp(num2(p[0]), 0, NORM) / NORM * cr.w, cr.y + clamp(num2(p[1]), 0, NORM) / NORM * cr.h]);
-    if (pts.length >= 3) {
-      const xs = pts.map((p) => p[0]);
-      const ys = pts.map((p) => p[1]);
-      const scx = (Math.min(...xs) + Math.max(...xs)) / 2;
-      const scy = (Math.min(...ys) + Math.max(...ys)) / 2;
-      // Only trust the outline when it actually sits in the drawn box.
-      if (scx >= box.x - box.w * 0.2 && scx <= box.x + box.w * 1.2 && scy >= box.y - box.h * 0.2 && scy <= box.y + box.h * 1.2) shape = pts;
-    }
-  }
+  const {raw,input,geometry} = best;
+  const ocrBox = geometry.box || {...box};
+  const ocrSource = {pageId:page.id,slice:cr,inputBox:input.rawBox,rawPolygon:input.rawPolygon,
+    order:input.order,units:input.units};
+  const shape = geometry.selected && geometry.polygon?.every(([x,y])=>
+    x>=box.x && x<=box.x+box.w && y>=box.y && y<=box.y+box.h) ? geometry.polygon : null;
   // Same steps as the first page translation: sample the bubble fill from the
   // outline; a non-uniform area means the text sits on artwork and is inpainted.
   const sampled = shape ? autoBg(page, box, shape) : autoBg(page, box);
@@ -4416,6 +4390,9 @@ async function translatePickedBox(page, box) {
   const region = {
     id: uid(),
     box: { ...box },
+    ocrBox,
+    ocrSource,
+    geometry: {...geometry,status:'manual'},
     shape,
     shapeFrac: shape ? shapeFractions(shape, box) : null,
     shapeStyle: 'auto',
@@ -4511,7 +4488,20 @@ function startPickTextDrag(e, page, overlay) {
     const w = Math.abs(last.x - start.x);
     const h = Math.abs(last.y - start.y);
     if (w < 8 || h < 8) return;
+    const placement = state.geometryPlacement;
     stopPickTextMode();
+    if (placement) {
+      const r = placement.pageId === page.id && page.regions.find(r => r.id === placement.regionId);
+      if (!r || currentPage() !== page) return;
+      r.box = {x,y,w,h};
+      r.shape = r.shapeFrac = null;
+      r.layoutSource = 'manual-placement';
+      r.geometry = {...r.geometry,status:'manual'};
+      r.mappingIssue = null;
+      commitHistory(page);
+      renderEditor(page.id);
+      return;
+    }
     const ownJob = !state.job;
     if (ownJob) { state.job = { label: 'กำลังอ่านข้อความ...', pct: 0, cancel: false, ctrl: null }; els.jobBar.hidden = false; }
     translatePickedBox(page, { x, y, w, h }).finally(() => { if (ownJob) jobEnd(); });
@@ -4717,6 +4707,23 @@ function reviewPanel(page, b) {
 function draftControls(page, r, container) {
   const status = document.createElement('div');
   status.className = 'cb-info';
+  if (geometryNeedsReview(r)) {
+    status.textContent = 'ต้องตรวจตำแหน่ง · ' + (r.mappingIssue === 'outline-ocr-disjoint'
+      ? 'กรอบ OCR ไม่ตรงกับเส้นขอบ' : 'กรอบ OCR ยังยืนยันไม่ได้');
+    const place = document.createElement('button');
+    place.type = 'button';
+    place.className = 'btn ghost geometry-place';
+    place.textContent = 'กำหนดตำแหน่งคำแปล';
+    place.onclick = () => {
+      if (page._maskBusy || page.status === 'translating') return;
+      setEditorMode('text');
+      setPickTextMode(true);
+      state.geometryPlacement = { pageId: page.id, regionId: r.id };
+      toast('ลากกรอบคำแปลบนภาพ');
+    };
+    container.append(status, place);
+    return;
+  }
   const boxes = dependencies(page, r).map(id => page.cleaningBoxes.find(b => b.id === id));
   status.textContent = boxes.filter(Boolean).map(b => reviewLabel(page, b)).join(' / ')
     || (r.independent ? 'ข้อความอิสระ' : 'ยังไม่ได้คลีน');
@@ -4812,15 +4819,19 @@ function changeCleaningSettings() {
 function warnExport(pages) {
   if (!state.exportText) return true;
   let count = 0;
+  let unplaced = 0;
   for (const page of pages) {
     ensureCleaningLayer(page);
+    unplaced += page.regions.filter(r => r.visible && r.translation && geometryNeedsReview(r)).length;
     count += page.regions.filter(r => {
       if (!canRenderTextBox(page, r) || r.independent) return false;
       const ids = dependencies(page, r);
       return !ids.length || ids.some(id => !approved(page, page.cleaningBoxes.find(b => b.id === id)));
     }).length;
   }
-  return !count || window.confirm('มี ' + count + ' กล่องที่ควรตรวจสอบผลคลีน ต้องการส่งออกต่อหรือไม่?');
+  if (!count && !unplaced) return true;
+  const placement = unplaced ? ' · คำแปล ' + unplaced + ' กล่องยังไม่ได้กำหนดตำแหน่งและจะไม่อยู่ในภาพ' : '';
+  return window.confirm('มี ' + count + ' กล่องที่ควรตรวจสอบผลคลีน' + placement + ' ต้องการส่งออกต่อหรือไม่?');
 }
 
 function updateCleanBoxPanel(page = currentPage()) {
@@ -6329,7 +6340,7 @@ function interiorTextBox(g, bubbleBox) {
 }
 
 function initializeOcrTypography(page, r, cleaningBox) {
-  if (!r.translation?.trim() || r.fontSize != null) return;
+  if (!r.translation?.trim() || r.fontSize != null || geometryNeedsReview(r)) return;
   const dialogue = !['sfx', 'sign'].includes(r.kind) && !r.glow;
   if (dialogue) {
     r.angle = 0;
@@ -6420,8 +6431,12 @@ function storeTranslation(page, regions, partial) {
       old.translationStatus = 'translated';
     }
     old.ocrBox = region.ocrBox;
+    // A suspicious new reading cannot silently invalidate a placement the user set.
+    if (old.geometry?.status !== 'manual') {
+      old.geometry = region.geometry;
+      old.mappingIssue = region.mappingIssue;
+    }
     old.ocrSource = region.ocrSource;
-    old.mappingIssue = region.mappingIssue;
     return old;
   });
   page.regions = [...page.regions.filter(r => r.source === 'manual' || partial && !matched.has(r.id)), ...incoming];
@@ -6432,7 +6447,7 @@ function storeTranslation(page, regions, partial) {
   const cleaningByRegion = new Map(page.cleaningBoxes.map(b => [b.legacyRegionId, b]));
   for (const r of fresh) initializeOcrTypography(page, r, cleaningByRegion.get(r.id));
   page._cleaningLayerKey = null;
-  const translated = new Set(incoming.filter(r => r.translation?.trim()).map(r => r.id));
+  const translated = new Set(incoming.filter(r => r.translation?.trim() && !geometryNeedsReview(r)).map(r => r.id));
   return page.cleaningBoxes.filter(b => translated.has(b.legacyRegionId) && b.pendingApply &&
     !b.reverted && b.status === CLEAN_STATUS.PENDING && !b.result && b.settings?.place !== 'none' &&
     b.box.w >= 6 && b.box.h >= 6 && b.box.x >= 0 && b.box.y >= 0 &&
@@ -6490,9 +6505,10 @@ function collectChunkRegion(regions, region, chunk, pageHeight) {
   const bottom = chunk.y + chunk.h < pageHeight
     ? chunk.y + chunk.h - region.box.y - region.box.h : Infinity;
   const candidate = { region, index: chunk.index, clearance: Math.min(top, bottom) };
-  const source = normalizeOcrIdentity(region.original);
+  const source = geometryNeedsReview(region) ? '' : normalizeOcrIdentity(region.original);
   const matches = source && chunk.index > 0 ? regions.filter(old => {
-    if (old.index !== chunk.index - 1 || normalizeOcrIdentity(old.region.original) !== source) return false;
+    if (old.index !== chunk.index - 1 || geometryNeedsReview(old.region) ||
+        normalizeOcrIdentity(old.region.original) !== source) return false;
     const b = old.region.ocrBox;
     const w = Math.min(b.x + b.w, ocr.x + ocr.w) - Math.max(b.x, ocr.x);
     const h = Math.min(b.y + b.h, ocr.y + ocr.h) - Math.max(b.y, ocr.y);
@@ -6683,6 +6699,12 @@ async function translateAll() {
    ========================================================= */
 
 function exportDiagnostics() {
+  const includeText = $('#diagnosticIncludeText').checked;
+  const safeText = value => {
+    let text = String(value || '');
+    if (state.tempApiKey) text = text.split(state.tempApiKey).join('[REDACTED]');
+    return text.replace(/data:image\/[^;,\s]+;base64,[A-Za-z0-9+/=\s]+|AIza[\w-]{35}|\b(?:Bearer|Basic)\s+\S+|\b(?:api[ _-]?key|secret|token|authorization)\s*[:=]\s*\S+/gi,'[REDACTED]');
+  };
   const numericBox = b => b && [b.x,b.y,b.w,b.h].every(Number.isFinite)
     ? {x:b.x,y:b.y,w:b.w,h:b.h} : null;
   const pages = state.pages.map(page => {
@@ -6699,6 +6721,19 @@ function exportDiagnostics() {
           slice: slice ? {index:slice.index,...numericBox(slice),sourcePageId:source.pageId} : null,
           rawOcrGeometry: source?.inputBox?.every(Number.isFinite) ? source.inputBox.slice(0,4) : null,
           normalizedOcrGeometry: numericBox(r.ocrBox),
+          rawPolygon: source?.rawPolygon ?? null,
+          coordinateContract: source ? {
+            adapter:'slice-normalized-to-original-pixels',order:source.order ?? 'legacy-xyxy',
+            units:source.units ?? 'normalized-1000',ocrResize:source.ocrImage ?? null,
+            steps:['interpret-field-order','validate-grid','scale-by-slice','add-slice-offset'],
+          } : null,
+          geometryValidation: r.geometry ?? null,
+          geometryStatus: r.geometry?.status ?? 'legacy',
+          sourceTextDirection:'unknown',
+          targetTextDirection: state.lang === 'th' ? 'horizontal' : 'unspecified',
+          textBoxGeometrySource: r.layoutSource ?? 'legacy',
+          cleaningBoxGeometrySource: cleaning.length ? 'independent-cleaning-box' : null,
+          ...(includeText ? {ocrText:safeText(r.original),translation:safeText(r.translation)} : {}),
           mapping: {textBoxId:textBoxes.get(r.id)?.id ?? null, hasTranslation:Boolean(r.translation?.trim()),
             issue:r.mappingIssue ?? null},
           bubbleGeometry: cleaning[0]?.polygon?.map(([x,y]) => [x,y]) ?? null,
@@ -6716,12 +6751,13 @@ function exportDiagnostics() {
           wrappedLines:layout.lines.map(line => ({width:line.width, height:line.h,
             graphemes:splitGraphemes(line.items.map(item => item.text).join('')).length})),
           textBounds:layout.ink.bounds, overflow:layout.overflow.any,
-          layoutStatus:r.mappingIssue || layout.overflow.any ? 'needs-layout-review' : 'fits',
+          layoutStatus:geometryNeedsReview(r) ? 'needs-geometry-review' :
+            r.mappingIssue || layout.overflow.any ? 'needs-layout-review' : 'fits',
         };
       }),
     };
   });
-  downloadBlob(new Blob([JSON.stringify({applicationVersion:'1.0.0 / 5.0.25',pages},null,2)],
+  downloadBlob(new Blob([JSON.stringify({applicationVersion:'1.0.0 / 5.0.26',schemaVersion:2,pages},null,2)],
     {type:'application/json'}),'manga-layout-diagnostics.json');
 }
 

@@ -12,6 +12,7 @@ const repoRoot = path.resolve(here, '../..');
 const appPath = path.join(repoRoot, 'public/app.js');
 const enginePath = path.join(repoRoot, 'public/clean-engine.js');
 const modelPath = path.join(repoRoot, 'public/page-model.js');
+const geometryPath = path.join(repoRoot, 'public/ocr-geometry.js');
 
 function stubElement(tag) {
   const el = {
@@ -80,6 +81,7 @@ export async function loadApp() {
   const src = fs.readFileSync(appPath, 'utf8');
   let mod = src.replace(/from '\.\/clean-engine\.js'/g, `from '${pathToFileURL(enginePath).href}'`);
   mod = mod.replace(/from '\.\/page-model\.js'/g, `from '${pathToFileURL(modelPath).href}'`);
+  mod = mod.replace("from './ocr-geometry.js'", `from '${pathToFileURL(geometryPath).href}'`);
   const initRe = /\ninit\(\);\s*$/;
   if (!initRe.test(mod)) throw new Error('app.js init() marker not found');
   mod = mod.replace(initRe, '\n');

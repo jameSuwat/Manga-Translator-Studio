@@ -74,11 +74,15 @@ export function dependencies(page, region) {
 
 // Regions are the live edit model behind TextBoxes. Cleaning review describes
 // the artwork only. A queued automatic attempt briefly holds its own text.
+export function geometryNeedsReview(region) {
+  return region?.geometry?.status === 'invalid' || region?.geometry?.status === 'uncertain';
+}
+
 export function canRenderTextBox(page, item, enabled = true) {
   if (!enabled || !page?.id || !item?.id) return false;
   const region = page.textBoxes?.includes(item)
     ? page.regions?.find(r => r.id === item.legacyRegionId) : item;
-  if (!region || !page.regions?.includes(region) ||
+  if (!region || !page.regions?.includes(region) || geometryNeedsReview(region) ||
       region.visible === false || page._autoCleanPending?.has(region.id) ||
       !(region.translation?.trim() || region.image)) return false;
   if (region.source === 'ocr' && region.draftPageId !== page.id) return false;
@@ -643,7 +647,7 @@ export function migratePageModel(page) {
         tbByRegion.set(r.id, tb);
         report.textBoxes++;
       }
-      if (r.source !== 'manual' && r.box && !cbByRegion.has(r.id)) {
+      if (r.source !== 'manual' && !geometryNeedsReview(r) && r.box && !cbByRegion.has(r.id)) {
         const cb = cleaningBoxFromRegion(r, { id: 'clean-' + r.id });
         if (cb) {
           page.cleaningBoxes.push(cb);
@@ -728,7 +732,7 @@ const TEXT_REGION_FIELDS = [
   'translation', 'original', 'parts', 'color', 'color2', 'gradientAngle', 'bold', 'italic',
   'align', 'font', 'fontPick', 'fontSize', 'outlineColor', 'glowColor', 'glow', 'angle',
   'size', 'offset', 'opacity', 'rot', 'skewX', 'skewY', 'image', 'visible', 'kind',
-  'lineHeight', 'wrapping', 'autoFit', 'source', 'independent', 'confirmedFree', 'cleaningIds', 'draftPageId', 'ocrStatus', 'translationStatus', 'ocrBox', 'layoutSource', 'ocrSource', 'mappingIssue',
+  'lineHeight', 'wrapping', 'autoFit', 'source', 'independent', 'confirmedFree', 'cleaningIds', 'draftPageId', 'ocrStatus', 'translationStatus', 'ocrBox', 'layoutSource', 'ocrSource', 'mappingIssue', 'geometry',
 ];
 
 function cloneTextRegion(r) {
@@ -736,7 +740,7 @@ function cloneTextRegion(r) {
   for (const f of TEXT_REGION_FIELDS) {
     const v = r[f];
     if (v === undefined) continue;
-    if (f === 'parts' || f === 'offset' || f === 'cleaningIds' || f === 'ocrSource') out[f] = cloneJson(v);
+    if (f === 'parts' || f === 'offset' || f === 'cleaningIds' || f === 'ocrSource' || f === 'geometry') out[f] = cloneJson(v);
     else out[f] = v;
   }
   out.box = cloneBox(r.box);
