@@ -166,9 +166,10 @@ async function setup(page, files = [FIXTURES.page]) {
     const url = new URL(route.request().url());
     const data = { configured: true, serverless: true, models: [], keys: [] };
     if (url.pathname === '/api/translate') {
-      api.count++;
+      const index = api.count++;
       if (api.wait) await api.wait;
-      return route.fulfill({ json: { regions: api.regions, terms: [] } });
+      const regions = typeof api.regions === 'function' ? api.regions(index) : api.regions;
+      return route.fulfill({ json: { regions, terms: [] } });
     }
     return route.fulfill({ json: data });
   });
@@ -520,6 +521,137 @@ test('WF-B08 cancelling automatic cleaning retains received text and stops the n
   expect(errors).toEqual([]);
 });
 
+function layoutFixture(w, h, bubble, ink) {
+  const pixels = new PNG({width:w,height:h});
+  const paint = (rect, rgb) => {
+    const color = Buffer.from([...rgb,255]);
+    for (let y=rect[1]; y<rect[3]; y++) pixels.data.fill(color,(y*w+rect[0])*4,(y*w+rect[2])*4);
+  };
+  paint([0,0,w,h],[110,130,150]);
+  paint(bubble,[15,15,15]);
+  const rim = Math.max(3,Math.round(w/150));
+  paint([bubble[0]+rim,bubble[1]+rim,bubble[2]-rim,bubble[3]-rim],[255,255,255]);
+  paint(ink,[20,20,20]);
+  return pixels;
+}
+
+function mockOcr(w, h, box, outline, translation, y=0) {
+  const point = ([x,v]) => [1000*x/w,1000*(v-y)/h];
+  return {...sample, box:[...point(box.slice(0,2)),...point(box.slice(2))],
+    shape: outline ? [point(outline.slice(0,2)),point([outline[2],outline[1]]),
+      point(outline.slice(2)),point([outline[0],outline[3]])] : null, translation};
+}
+
+test('P24 readable Thai layout scales in image units and stays fixed after zoom, edits and reclean', async ({page}) => {
+  const sizes = [[480,320],[1080,720],[2160,1440]];
+  const translation = 'ทดสอบภาษาไทย 25% และ English!';
+  const pages = sizes.map(([w,h],i) => {
+    const rect = f => f.map((v,j) => Math.round(v*(j%2?h:w)));
+    const bubble = rect([.18,.18,.82,.82]);
+    const ink = rect([.49,.42,.53,.58]);
+    const shape = rect([.21,.21,.79,.79]);
+    const input = layoutFixture(w,h,bubble,ink);
+    return { mock:mockOcr(w,h,ink,shape,translation), original: input, ink,
+      file:{name:'layout-'+i+'.png',mimeType:'image/png',buffer:PNG.sync.write(input)} };
+  });
+  const {api,errors}=await setup(page,pages.map(p=>p.file));
+  api.regions = index => [pages[index].mock];
+  await page.click('#translateAllBtn');
+  await page.waitForFunction(() => __mts.state.pages.every(p => p.status === 'done') && !__mts.state.translatingAll);
+  const metrics = await page.evaluate(() => __mts.state.pages.map(p => {
+    const r=p.regions[0], b=p.cleaningBoxes[0];
+    return {width:p.width, box:r.box, ocr:r.ocrBox, font:r.fontSize, angle:r.angle,
+      source:r.layoutSource, clean:b.status, reasons:b.reasons, glyph:b.result?.glyphReview?.inside};
+  }));
+  for(const m of metrics) {
+    expect(m.source,JSON.stringify(m)).toBe('bubble-interior');
+    expect(m.box.w).toBeGreaterThan(m.ocr.w*5);
+    expect(m.font).toBeGreaterThan(14);
+    expect(m.angle).toBe(0);
+    expect(m.clean).toBe('applied');
+    expect(m.glyph).toBe(0);
+  }
+  for(const m of metrics) {
+    const proportional = Math.min(160, metrics[0].font*m.width/480);
+    expect(Math.abs(m.font-proportional)/m.width,JSON.stringify(metrics)).toBeLessThan(.01);
+    expect(Math.abs(m.box.w/m.width-metrics[0].box.w/480)).toBeLessThan(.02);
+  }
+  await expect(page.locator(overlay)).toHaveText(translation);
+  const before = await png(page,null,true);
+  const cleanOnly = await png(page,'p24-layout-clean-only');
+  const box=metrics[0].box;
+  for(let y=0;y<before.height;y++) for(let x=0;x<before.width;x++) {
+    if(x>=Math.floor(box.x)-1 && x<=Math.ceil(box.x+box.w)+1 && y>=Math.floor(box.y)-1 && y<=Math.ceil(box.y+box.h)+1) continue;
+    const j=(y*before.width+x)*4;
+    if (before.data.readUInt32LE(j) !== cleanOnly.data.readUInt32LE(j)) throw Error('text escaped layout box');
+  }
+  expect(comparePixels(before,cleanOnly).changedPixels).toBeGreaterThan(0);
+  await page.click('#zoomIn');
+  await page.click('#zoomOut');
+  await page.click('#zoomFit');
+  await page.setViewportSize({width:1080,height:780});
+  await page.locator('.page-sheet').nth(1).locator('canvas').click({position:{x:4,y:4},force:true});
+  await page.locator('.page-sheet').first().locator('canvas').click({position:{x:4,y:4},force:true});
+  await page.locator(draft).first().fill('ข้อความใหม่ที่ยาวขึ้น '.repeat(20));
+  await expect(page.locator('.page-sheet.active .bubble')).toHaveAttribute('data-overflow','1');
+  await clean(page);
+  await page.click('#modeTextBtn');
+  expect(await page.evaluate(() => {
+    const r=__mts.currentPage().regions[0];
+    return {box:r.box,font:r.fontSize};
+  })).toEqual({box,font:metrics[0].font});
+  expect(errors).toEqual([]);
+  fs.mkdirSync(output,{recursive:true});
+  fs.writeFileSync(path.join(output,'p24-layout.json'),JSON.stringify(metrics,null,2));
+  fs.writeFileSync(path.join(output,'p24-layout-after.png'),PNG.sync.write(before));
+  fs.writeFileSync(path.join(output,'p24-layout-original.png'),PNG.sync.write(pages[0].original));
+});
+
+test('P24 uncertain OCR geometry stays horizontal, visible and marked for review', async ({page}) => {
+  const {api,errors}=await setup(page);
+  api.regions=[{...sample,box:[480,200,525,700],shape:null,angle:90,translation:'ทั้งหมด 35% และ English'}];
+  await page.click('#retranslateBtn');
+  await page.waitForFunction(() => __mts.currentPage().status === 'done');
+  await expect(page.locator(overlay)).toHaveText('ทั้งหมด 35% และ English');
+  await expect(page.locator('.bl-item').first()).toContainText('ใช้กรอบ OCR');
+  await expect(page.locator('.page-sheet.active .bubble')).toHaveAttribute('data-overflow','1');
+  const state = await page.evaluate(() => {
+    const p=__mts.currentPage(), r=p.regions[0];
+    return {angle:r.angle, box:r.box, ocr:r.ocrBox, wrap:r.wrapping, status:p.cleaningBoxes[0].status};
+  });
+  expect(state).toMatchObject({angle:0,wrap:'nowrap',status:'blocked'});
+  expect(state.box).toEqual(state.ocr);
+  equalPixels(await png(page),PNG.sync.read(fs.readFileSync(FIXTURES.page)));
+  expect(errors).toEqual([]);
+});
+
+test('P24 keeps the complete bubble at a long-page OCR seam', async ({page}) => {
+  const w=1080,h=6000, chunkH=1458, nextY=1312;
+  const bubble=[210,1325,870,1515], ink=[450,1380,630,1440];
+  const pixels=layoutFixture(w,h,bubble,ink);
+  const {api,errors}=await setup(page,[{name:'seam.png',mimeType:'image/png',buffer:PNG.sync.write(pixels)}]);
+  const mock = (outline,y) => mockOcr(w,chunkH,ink,outline,'แปลข้ามช่วงภาพ',y);
+  api.regions = i => i===0 ? [mock([229,1338,851,1458],0)] : i===1 ? [mock([229,1338,851,1500],nextY)] : [];
+  await page.click('#retranslateBtn');
+  await page.waitForFunction(() => __mts.currentPage().status === 'done');
+  await expect(page.locator(overlay)).toHaveText('แปลข้ามช่วงภาพ');
+  expect(await page.evaluate(() => {
+    const p=__mts.currentPage(), r=p.regions[0], b=p.cleaningBoxes[0];
+    return {count:p.regions.length, bottom:Math.round(Math.max(...b.polygon.map(pt=>pt[1]))), status:b.status, font:r.fontSize};
+  })).toMatchObject({count:1,bottom:1500,status:'applied',font:expect.any(Number)});
+  const after=await png(page,'p24-seam-after');
+  expect([after.width,after.height]).toEqual([w,h]);
+  let changed=0;
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++) {
+    const pos=(y*w+x)*4;
+    if(after.data.readUInt32LE(pos)===pixels.data.readUInt32LE(pos)) continue;
+    if(x<ink[0] || x>=ink[2] || y<ink[1] || y>=ink[3]) throw Error('outside glyph '+x+','+y);
+    changed++;
+  }
+  expect(changed).toBe((ink[2]-ink[0])*(ink[3]-ink[1]));
+  expect(errors).toEqual([]);
+});
+
 function annotation(name, file = manual) {
   const {region:r} = read(file).find(t=>t.name===name);
   const {x,y,w,h}=r.box;
@@ -699,7 +831,7 @@ test.describe('Local dataset only',()=>{
       expect(await info(page)).toMatchObject({status:'blocked', approval:null});
       const original = PNG.sync.read(await download(page,'#originalExport'));
       equalPixels(await png(page),original);
-      expect(comparePixels(await png(page,null,true),original).changedPixels).toBeGreaterThan(0);
+      expect(comparePixels(await png(page,id === 'R-35' ? 'p24-burst-after' : null,true),original).changedPixels).toBeGreaterThan(0);
     }
     expect(errors).toEqual([]);
   });

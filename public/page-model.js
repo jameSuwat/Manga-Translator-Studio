@@ -728,7 +728,7 @@ const TEXT_REGION_FIELDS = [
   'translation', 'original', 'parts', 'color', 'color2', 'gradientAngle', 'bold', 'italic',
   'align', 'font', 'fontPick', 'fontSize', 'outlineColor', 'glowColor', 'glow', 'angle',
   'size', 'offset', 'opacity', 'rot', 'skewX', 'skewY', 'image', 'visible', 'kind',
-  'lineHeight', 'wrapping', 'autoFit', 'source', 'independent', 'confirmedFree', 'cleaningIds', 'draftPageId', 'ocrStatus', 'translationStatus', 'ocrBox',
+  'lineHeight', 'wrapping', 'autoFit', 'source', 'independent', 'confirmedFree', 'cleaningIds', 'draftPageId', 'ocrStatus', 'translationStatus', 'ocrBox', 'layoutSource',
 ];
 
 function cloneTextRegion(r) {

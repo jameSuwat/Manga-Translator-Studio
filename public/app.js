@@ -759,7 +759,7 @@ function fitText(ctx, parts, maxW, maxH, lang, region, opts = {}) {
     const bbH = m.widest * Math.sin(ang) + m.totalH * Math.cos(ang);
     // Keep a small width margin (2%), so the browser's own line wrapping inside
     // the editable box never adds a line that the canvas fitting did not count.
-    if (m.totalH <= maxH && bbH <= maxH && bbW <= maxW * 0.98) {
+    if (m.totalH <= maxH && bbH <= maxH && bbW <= maxW * (opts.widthRatio ?? 0.98)) {
       best = m;
       lo = mid;
     } else {
@@ -1020,7 +1020,8 @@ function layoutText(ctx, text, r, lang) {
   const fitH = Math.max(6, soft.h * FIT_FILL);
   const base = autoFit ? fitText(ctx, parts, fitW, fitH, lang, r, { minSize: 4, ...opts }) : null;
   const size = clamp(Number(r.size) || 1, 1, 2);
-  const shownFont = Number(r.fontSize) ? clamp(Number(r.fontSize), 8, 36) : (Number(state.style.fontSize) || 14);
+  const shownFont = Number(r.fontSize) ? clamp(Number(r.fontSize), AUTO_FIT_LIMITS.MIN_PX, AUTO_FIT_LIMITS.MAX_PX)
+    : (Number(state.style.fontSize) || 14);
   let m = base;
   const area = soft;
   let targetPx;
@@ -1832,7 +1833,7 @@ function parseHex(value) {
 function planChunks(page) {
   const W = page.width;
   const H = page.height;
-  if (H <= W * 2.2) return [{ index: 0, x: 0, y: 0, w: W, h: H, skipTop: 0 }];
+  if (H <= W * 2.2) return [{ index: 0, x: 0, y: 0, w: W, h: H }];
   let chunkH = Math.round(W * 1.35);
   const overlap = Math.round(chunkH * 0.1);
   const maxChunks = 10;
@@ -1843,7 +1844,7 @@ function planChunks(page) {
   let i = 0;
   while (y < H && i < maxChunks + 2) {
     const h = Math.min(chunkH, H - y);
-    chunks.push({ index: i, x: 0, y, w: W, h, skipTop: i > 0 ? overlap : 0 });
+    chunks.push({ index: i, x: 0, y, w: W, h });
     if (y + h >= H) break;
     y += step;
     i++;
@@ -1901,6 +1902,7 @@ function mapRegion(raw, chunk, page) {
     w: (x1 - x0) * sx,
     h: (y1 - y0) * sy,
   };
+  const ocrBox = { ...box };
   let shape = null;
   if (Array.isArray(raw.shape) && raw.shape.length >= 3) {
     const pts = raw.shape
@@ -1966,7 +1968,7 @@ function mapRegion(raw, chunk, page) {
   return {
     id: uid(),
     box,
-    ocrBox: { ...box },
+    ocrBox,
     shape,
     shapeFrac,
     shapeStyle: 'auto',
@@ -2120,14 +2122,36 @@ function boundaryFor(canvas, r, safety) {
   const center = boxCenter(r.box);
   const poly = safety.safePoly.map(([x,y]) => rotPoint(x,y,...center,Number(r.rot)||0));
   const xs = poly.map(p => p[0]), ys = poly.map(p => p[1]);
+  const left = Math.floor(Math.min(...xs)), right = Math.ceil(Math.max(...xs));
+  const top = Math.floor(Math.min(...ys)), bottom = Math.ceil(Math.max(...ys));
+  const windowFor = pad => {
+    const x = Math.max(0, left-pad), y = Math.max(0, top-pad);
+    return { x, y, w: Math.min(canvas.width, right+pad)-x, h: Math.min(canvas.height, bottom+pad)-y };
+  };
+  const maxPixels = 2000000;
   const pad = Math.max(56, Math.ceil(Math.max(r.box.w,r.box.h)*.4));
-  const x = Math.max(0, Math.floor(Math.min(...xs))-pad);
-  const y = Math.max(0, Math.floor(Math.min(...ys))-pad);
-  const w = Math.min(canvas.width, Math.ceil(Math.max(...xs))+pad)-x;
-  const h = Math.min(canvas.height, Math.ceil(Math.max(...ys))+pad)-y;
-  if (w*h > 2000000 || w <= 0 || h <= 0) return { status:'invalid', reason:'invalid-boundary-window' };
+  let window = windowFor(pad);
+  const bounded = window.w * window.h > maxPixels;
+  // Shrink only the context, never the polygon or the verification budget.
+  // Keep at least the normal minimum context for a high-resolution crop.
+  if (bounded) {
+    let lo = 56, hi = pad;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const roi = windowFor(mid);
+      if (roi.w * roi.h <= maxPixels) lo = mid;
+      else hi = mid - 1;
+    }
+    window = windowFor(lo);
+  }
+  const {x,y,w,h} = window;
+  if (w*h > maxPixels || w <= 0 || h <= 0) return { status:'invalid', reason:'invalid-boundary-window' };
   const img = canvas.getContext('2d').getImageData(x,y,w,h);
-  return { x,y,sourcePixels:img.data,...analyzeBoundary(img.data,w,h,poly.map(([u,v]) => [u-x,v-y])) };
+  const analysis = analyzeBoundary(img.data,w,h,poly.map(([u,v]) => [u-x,v-y]));
+  // A reduced context is only useful when it proves an enclosed field.
+  // Do not enter the legacy open-artwork path from a crop that used to fail.
+  if (bounded && analysis.status !== 'verified') return { status:'invalid', reason:'invalid-boundary-window' };
+  return { x, y, sourcePixels: img.data, ...analysis };
 }
 
 function inspectBox(page, b) {
@@ -4258,6 +4282,7 @@ async function translatePickedBox(page, box) {
   // padding around the drawn box), so clean/inpaint follows the text itself.
   const cr = cropRectFor(page, box);
   const num2 = (v) => (Number.isFinite(+v) ? +v : 0);
+  const ocrBox = { ...box };
   let shape = null;
   if (Array.isArray(raw.shape) && raw.shape.length >= 3) {
     const pts = raw.shape
@@ -4600,6 +4625,12 @@ function draftControls(page, r, container) {
   status.textContent = boxes.filter(Boolean).map(b => reviewLabel(page, b)).join(' / ')
     || (r.independent ? 'ข้อความอิสระ' : 'ยังไม่ได้คลีน');
   container.append(status);
+  if (r.layoutSource === 'ocr-fallback') {
+    const hint = document.createElement('div');
+    hint.className = 'cb-info';
+    hint.textContent = 'ใช้กรอบ OCR · ตรวจตำแหน่งและขนาดข้อความ';
+    container.append(hint);
+  }
   for (const b of boxes.filter(Boolean)) {
     const edit = document.createElement('button');
     edit.type = 'button';
@@ -5389,7 +5420,7 @@ function selectBubble(id, focusText = false) {
     els.styleTextHex.textContent = picked.color.toUpperCase();
     els.styleBoxColor.value = picked.fill;
     els.styleBoxHex.textContent = picked.fill.toUpperCase();
-    const fv = clamp(Number(picked.fontSize) || state.style.fontSize || 14, 8, 36);
+    const fv = clamp(Number(picked.fontSize) || state.style.fontSize || 14, AUTO_FIT_LIMITS.MIN_PX, AUTO_FIT_LIMITS.MAX_PX);
     els.styleFont.value = String(fv);
     els.styleFontVal.textContent = fv + 'px';
     const ov = clamp(Number(picked.opacity != null ? picked.opacity : state.style.opacity) || 0, 0, 100);
@@ -5622,7 +5653,7 @@ function updateBubbleTools(page) {
   els.bubbleImgClearBtn.hidden = !r.image;
   // Font size and alignment show the stored value only; they never change it.
   if (els.bubbleFontSize) {
-    const fsz = clamp(Number(r.fontSize) || state.style.fontSize || 14, 8, 36);
+    const fsz = clamp(Number(r.fontSize) || state.style.fontSize || 14, AUTO_FIT_LIMITS.MIN_PX, AUTO_FIT_LIMITS.MAX_PX);
     els.bubbleFontSize.value = String(fsz);
     if (els.bubbleFontSizeVal) els.bubbleFontSizeVal.textContent = fsz + 'px';
   }
@@ -6165,6 +6196,80 @@ async function loadFiles(fileList) {
    Translation
    ========================================================= */
 
+// The verified pixel interior is read-only evidence for layout. The rectangles
+// found here are never fed back into the cleaning engine.
+function interiorTextBox(g, bubbleBox) {
+  const heights = new Uint32Array(g.w);
+  const stack = new Int32Array(g.w);
+  let best = null;
+  let bestArea = 0;
+  for (let y = 0; y < g.h; y++) {
+    let depth = 0;
+    for (let x = 0; x <= g.w; x++) {
+      if (x < g.w) heights[x] = g.safe[y * g.w + x] ? heights[x] + 1 : 0;
+      const height = x < g.w ? heights[x] : 0;
+      while (depth && heights[stack[depth - 1]] > height) {
+        const h = heights[stack[--depth]];
+        const left = depth ? stack[depth - 1] + 1 : 0;
+        const w = x - left;
+        // Prefer a horizontal text area over a tall, narrow tail.
+        const usableH = Math.min(w, h);
+        if (w * usableH <= bestArea) continue;
+        bestArea = w * usableH;
+        best = { x: g.x + left, y: g.y + y + 1 - h + (h - usableH) / 2, w, h: usableH };
+      }
+      if (x < g.w) stack[depth++] = x;
+    }
+  }
+  if (!best) return null;
+  const pad = Math.max(2, Math.min(best.w, best.h) * 0.05);
+  // Keep proportional breathing room even when the pixel guard uses its
+  // maximum fixed-radius protection on a high-resolution image.
+  const w = Math.min(best.w - 2 * pad, bubbleBox.w * 0.8);
+  const h = Math.min(best.h - 2 * pad, bubbleBox.h * 0.8);
+  return { x: best.x + (best.w - w) / 2, y: best.y + (best.h - h) / 2, w, h };
+}
+
+function initializeOcrTypography(page, r, cleaningBox) {
+  if (!r.translation?.trim() || r.fontSize != null) return;
+  const dialogue = !['sfx', 'sign'].includes(r.kind) && !r.glow;
+  if (dialogue) {
+    r.angle = 0;
+    r.offset = [500, 500];
+    r.align = 'center';
+  }
+  let interior = null;
+  if (dialogue && cleaningBox?.polygon) {
+    const g = inspectBox(page, cleaningBox);
+    if (g.status === 'verified') interior = interiorTextBox(g, cleaningBox.box);
+  }
+  if (interior && interior.w >= 16 && interior.h >= 12 &&
+      !page.regions.some(other => other !== r && hasContent(other) &&
+        pointInPoly(...boxCenter(other.ocrBox || other.box), regionShape({ box: interior })))) {
+    r.box = interior;
+    r.shape = r.shapeFrac = null;
+    r.layoutSource = 'bubble-interior';
+  } else {
+    // Do not use an unverified contour to widen the box over artwork.
+    r.box = { ...(r.ocrBox || r.box) };
+    r.shape = r.shapeFrac = null;
+    r.layoutSource = 'ocr-fallback';
+    if (r.box.w < 6 * AUTO_FIT_LIMITS.MIN_PX && r.box.h > r.box.w) r.wrapping = 'nowrap';
+  }
+  const area = textAreaFor(r, 0.02);
+  const size = clamp(Number(r.size) || 1, 1, 2);
+  // Apply the width margin before wrapping. Rejecting almost-full lines
+  // after wrapping makes the fit predicate jump at line breaks.
+  const fitted = fitText(mctx, regionParts(r), area.w * 0.98, area.h, state.lang, r, {
+    lh: lineHeightFor(r), wrap: wrapModeFor(r), minSize: AUTO_FIT_LIMITS.MIN_PX, widthRatio: 1,
+  });
+  // Extremely tight fallback regions keep a readable floor and use the
+  // existing overflow warning rather than silently shrinking the text.
+  const min = r.layoutSource === 'ocr-fallback' ? Math.max(AUTO_FIT_LIMITS.MIN_PX, state.style.fontSize)
+    : AUTO_FIT_LIMITS.MIN_PX;
+  r.fontSize = clamp(Math.floor(fitted.base / size), min, AUTO_FIT_LIMITS.MAX_PX);
+}
+
 function storeTranslation(page, regions, partial) {
   const previous = page.regions.filter(r => r.source !== 'manual');
   const sameRegion = (old, incoming) => {
@@ -6198,6 +6303,8 @@ function storeTranslation(page, regions, partial) {
   page.cleaningBoxes = page.cleaningBoxes.filter(b => b.kind !== 'region' || ids.has(b.legacyRegionId));
   page.textBoxes = page.textBoxes.filter(t => ids.has(t.legacyRegionId));
   stageDraft(page, fresh);
+  const cleaningByRegion = new Map(page.cleaningBoxes.map(b => [b.legacyRegionId, b]));
+  for (const r of fresh) initializeOcrTypography(page, r, cleaningByRegion.get(r.id));
   page._cleaningLayerKey = null;
   const translated = new Set(incoming.filter(r => r.translation?.trim()).map(r => r.id));
   return page.cleaningBoxes.filter(b => translated.has(b.legacyRegionId) && b.pendingApply &&
@@ -6245,6 +6352,25 @@ async function cleanAfterTranslation(page, boxes) {
   }
 }
 
+// Overlap crops can contain a partial bubble and then a complete observation
+// of the same text. Keep the stronger observation without combining outlines.
+function collectChunkRegion(regions, region, chunk, pageHeight) {
+  const ocr = region.ocrBox;
+  const top = chunk.y > 0 ? region.box.y - chunk.y : Infinity;
+  const bottom = chunk.y + chunk.h < pageHeight
+    ? chunk.y + chunk.h - region.box.y - region.box.h : Infinity;
+  const candidate = { region, index: chunk.index, clearance: Math.min(top, bottom) };
+  const duplicate = region.original && chunk.index > 0 ? regions.findIndex(old => {
+    if (old.index !== chunk.index - 1 || old.region.original !== region.original) return false;
+    const b = old.region.ocrBox;
+    const w = Math.min(b.x + b.w, ocr.x + ocr.w) - Math.max(b.x, ocr.x);
+    const h = Math.min(b.y + b.h, ocr.y + ocr.h) - Math.max(b.y, ocr.y);
+    return w > 0 && h > 0 && w * h >= 0.8 * Math.min(b.w * b.h, ocr.w * ocr.h);
+  }) : -1;
+  if (duplicate === -1) regions.push(candidate);
+  else if (candidate.clearance > regions[duplicate].clearance) regions[duplicate] = candidate;
+}
+
 async function translatePage(page) {
   if (!state.pages.includes(page) || page._maskBusy || page.status === 'translating') return;
   const current = translationGuard(page);
@@ -6262,7 +6388,7 @@ async function translatePage(page) {
   let newTerms = 0;
   try {
     const chunks = planChunks(page);
-    const regions = [];
+    const observations = [];
     const pageIdx = state.pages.indexOf(page);
     for (let i = 0; i < chunks.length; i++) {
       if (jobCancelled()) { cancelled = true; break; }
@@ -6311,14 +6437,15 @@ async function translatePage(page) {
       for (const raw of data.regions || []) {
         const r = mapRegion(raw, chunk, page);
         if (!r) continue;
-        if (chunk.skipTop && r.box.y + r.box.h / 2 < chunk.y + chunk.skipTop) continue;
-        regions.push(r);
+        collectChunkRegion(observations, r, chunk, page.height);
       }
       jobSet(`กำลังแปลหน้า ${pageIdx + 1}/${state.pages.length} · ${page.name}`, ((i + 1) / chunks.length) * 50);
     }
+    const regions = observations.map(({ region }) => region);
     if (!cancelled && !regions.some(r => r.translation) && page.regions.some(r => r.source !== 'manual')) {
       throw new Error('ไม่พบคำแปลใหม่ จึงเก็บฉบับร่างเดิมไว้');
     }
+    if (regions.length && current()) await ensureFontsReady();
     cancelled ||= jobCancelled() || !current();
     if (regions.length && current()) {
       const fresh = storeTranslation(page, regions, cancelled);
@@ -7224,7 +7351,7 @@ function bindEvents() {
       const page = currentPage();
       const r = selectedRegion(page);
       if (!r) return;
-      const size = clamp(Math.round(Number(els.bubbleFontSize.value) || 14), 8, 36);
+      const size = clamp(Math.round(Number(els.bubbleFontSize.value) || 14), AUTO_FIT_LIMITS.MIN_PX, AUTO_FIT_LIMITS.MAX_PX);
       r.fontSize = size;
       if (els.bubbleFontSizeVal) els.bubbleFontSizeVal.textContent = size + 'px';
       els.styleFont.value = String(size);
@@ -7393,7 +7520,7 @@ function bindEvents() {
   els.stylePreset.addEventListener('change', () => { st.preset = els.stylePreset.value; });
   els.styleAutoTrim.addEventListener('change', () => { st.autoTrim = els.styleAutoTrim.checked; });
   els.styleFont.addEventListener('input', () => {
-    const size = clamp(Number(els.styleFont.value) || 14, 8, 36);
+    const size = clamp(Number(els.styleFont.value) || 14, AUTO_FIT_LIMITS.MIN_PX, AUTO_FIT_LIMITS.MAX_PX);
     els.styleFontVal.textContent = size + 'px';
     const page = currentPage();
     const r = page ? selectedRegion(page) : null;
