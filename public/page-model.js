@@ -728,7 +728,7 @@ const TEXT_REGION_FIELDS = [
   'translation', 'original', 'parts', 'color', 'color2', 'gradientAngle', 'bold', 'italic',
   'align', 'font', 'fontPick', 'fontSize', 'outlineColor', 'glowColor', 'glow', 'angle',
   'size', 'offset', 'opacity', 'rot', 'skewX', 'skewY', 'image', 'visible', 'kind',
-  'lineHeight', 'wrapping', 'autoFit', 'source', 'independent', 'confirmedFree', 'cleaningIds', 'draftPageId', 'ocrStatus', 'translationStatus', 'ocrBox', 'layoutSource',
+  'lineHeight', 'wrapping', 'autoFit', 'source', 'independent', 'confirmedFree', 'cleaningIds', 'draftPageId', 'ocrStatus', 'translationStatus', 'ocrBox', 'layoutSource', 'ocrSource', 'mappingIssue',
 ];
 
 function cloneTextRegion(r) {
@@ -736,7 +736,7 @@ function cloneTextRegion(r) {
   for (const f of TEXT_REGION_FIELDS) {
     const v = r[f];
     if (v === undefined) continue;
-    if (f === 'parts' || f === 'offset' || f === 'cleaningIds') out[f] = cloneJson(v);
+    if (f === 'parts' || f === 'offset' || f === 'cleaningIds' || f === 'ocrSource') out[f] = cloneJson(v);
     else out[f] = v;
   }
   out.box = cloneBox(r.box);

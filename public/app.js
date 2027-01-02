@@ -1009,7 +1009,7 @@ const FIT_FILL = 1;
 // largest size that fits the box within [AUTO_FIT_LIMITS.MIN_PX, MAX_PX]; if
 // even the minimum size does not fit, it stays at the minimum and reports
 // overflow. Preview and export both call this same function.
-function layoutText(ctx, text, r, lang) {
+function layoutText(ctx, text, r, lang, inspectInk = false) {
   const soft = textAreaFor(r, 0.02);
   const parts = regionParts(r);
   const lh = lineHeightFor(r);
@@ -1041,6 +1041,26 @@ function layoutText(ctx, text, r, lang) {
     targetPx = shownFont * size;
     m = measureParts(ctx, parts, targetPx, fitW, lang, opts);
   }
+  let wrapW = fitW;
+  if (r.layoutSource && wrap === 'word' && parts.length === 1 && parts[0].runs.length === 1 &&
+      m.parts[0].lines.length > 1 && m.totalH <= fitH) {
+    // Keep the existing Thai segmentation and explicit breaks. Tighten the
+    // wrapping width only when the same number of lines becomes more balanced.
+    const spread = lines => Math.max(...lines.map(l => l.width)) - Math.min(...lines.map(l => l.width));
+    let bestSpread = spread(m.parts[0].lines);
+    for (const ratio of [0.9, 0.8]) {
+      const width = fitW * ratio;
+      const candidate = measureParts(ctx, parts, m.base, width, lang, opts);
+      const lines = candidate.parts[0].lines;
+      if (lines.length !== m.parts[0].lines.length || candidate.widest > width) continue;
+      const variation = spread(lines);
+      if (variation < bestSpread) {
+        bestSpread = variation;
+        wrapW = width;
+        m = candidate;
+      }
+    }
+  }
   const lines = m.parts.flatMap((p) => p.lines);
   const widest = m.widest || 0;
   const inkWidest = Math.max(0, ...m.parts.map((p) => p.blockInkW || 0));
@@ -1055,10 +1075,10 @@ function layoutText(ctx, text, r, lang) {
     autoFitClamped,
     fontCapped,
   };
-  return {
+  const layout = {
     fontSize: m.parts[0] ? m.parts[0].fontSize : m.base,
     base: m.base,
-    fitW,
+    fitW: wrapW,
     fitH,
     lines,
     area,
@@ -1072,6 +1092,15 @@ function layoutText(ctx, text, r, lang) {
     effectiveFontSize: Math.round(m.base * 100) / 100,
     overflow,
   };
+  if (inspectInk || r.layoutSource) {
+    const ink = measureLayoutInk(ctx, r, layout);
+    layout.ink = ink;
+    overflow.x ||= ink.outsideX;
+    overflow.y ||= ink.outsideY;
+    overflow.ink ||= ink.outsideX || ink.outsideY;
+    overflow.any ||= overflow.ink;
+  }
+  return layout;
 }
 
 // Content-aware clean for text sitting directly on artwork: fill the text area
@@ -1903,13 +1932,26 @@ function mapRegion(raw, chunk, page) {
     h: (y1 - y0) * sy,
   };
   const ocrBox = { ...box };
+  const ocrSource = {
+    pageId: page.id,
+    slice: { index: chunk.index, x: chunk.x, y: chunk.y, w: chunk.w, h: chunk.h },
+    inputBox: raw.box.map(Number),
+  };
   let shape = null;
+  let mappingIssue = null;
   if (Array.isArray(raw.shape) && raw.shape.length >= 3) {
     const pts = raw.shape
       .filter((p) => Array.isArray(p) && p.length >= 2 &&
         p.slice(0, 2).every(v => v !== null && v !== '' && Number.isFinite(Number(v))))
       .map((p) => [chunk.x + clamp(num(p[0]), 0, NORM) * sx, chunk.y + clamp(num(p[1]), 0, NORM) * sy]);
-    if (pts.length >= 3) shape = pts;
+    if (pts.length >= 3) {
+      const associated = pointInPoly(...boxCenter(ocrBox), pts) ||
+        [[box.x,box.y],[box.x+box.w,box.y],[box.x+box.w,box.y+box.h],[box.x,box.y+box.h]]
+          .some(p => pointInPoly(...p, pts)) ||
+        pts.some(([x,y]) => x >= box.x && x <= box.x+box.w && y >= box.y && y <= box.y+box.h);
+      if (associated) shape = pts;
+      else mappingIssue = 'outline-ocr-disjoint';
+    }
   }
   // The box and the outline must describe the same bubble. When the model's
   // box sits far from its own outline, trust the outline and take its bounds
@@ -1969,6 +2011,8 @@ function mapRegion(raw, chunk, page) {
     id: uid(),
     box,
     ocrBox,
+    ocrSource,
+    mappingIssue,
     shape,
     shapeFrac,
     shapeStyle: 'auto',
@@ -2571,7 +2615,7 @@ function foreignRegionsFor(page) {
     const srcTop = cumBefore(k);
     const shift = srcTop - dstTop;
     for (const r of srcPage.regions) {
-      if (!canRenderTextBox(srcPage, r)) continue;
+      if ((r.source === 'ocr' && !r.moved) || !canRenderTextBox(srcPage, r)) continue;
       const cTop = srcTop + r.box.y;
       const cBottom = cTop + r.box.h;
       if (cBottom <= dstTop || cTop >= dstTop + page.height) continue;
@@ -2914,9 +2958,6 @@ function drawStyledText(ctx, text, x, cy, fsize, st, fill) {
 // skew, outline and glow all follow the region settings. Each block (part) and
 // each inline run inside it uses its own style.
 function drawRegionText(ctx, r, lay) {
-  const fitW = lay.fitW || lay.area.w;
-  const total = lay.totalH;
-  const align = r.align === 'left' || r.align === 'right' ? r.align : 'center';
   const off = regionTextOffset(r);
   const angle = regionTextAngle(r);
   ctx.save();
@@ -2933,7 +2974,19 @@ function drawRegionText(ctx, r, lay) {
   ctx.translate(tcx + off.dx, lay.area.y + lay.area.h / 2 + off.dy);
   if (angle) ctx.rotate(degRad(angle));
   ctx.transform(1, Math.tan(degRad(r.skewY)), Math.tan(degRad(r.skewX)), 1, 0, 0);
-  let y = -total / 2;
+  visitTextRuns(r, lay, (item, x, cy, block) => {
+    const st = item.style;
+    ctx.font = fontString(item.fs, st);
+    const fill = textFill(ctx, st, block.x, block.y, block.w, block.h);
+    drawStyledText(ctx, item.text, x, cy, item.fs, st, fill);
+  });
+  ctx.restore();
+}
+
+function visitTextRuns(r, lay, visit) {
+  const fitW = lay.fitW || lay.area.w;
+  const align = r.align === 'left' || r.align === 'right' ? r.align : 'center';
+  let y = -lay.totalH / 2;
   for (const part of lay.parts) {
     const multiRun = part.runs && part.runs.length > 1;
     const blockH = Math.max(1, part.blockH);
@@ -2946,19 +2999,54 @@ function drawRegionText(ctx, r, lay) {
       const cy = ly + line.h / 2 + lfs * 0.03;
       let x = align === 'left' ? -fitW / 2 : align === 'right' ? fitW / 2 - line.width : -line.width / 2;
       for (const item of line.items) {
-        const st = item.style;
-        ctx.font = fontString(item.fs, st);
-        const fill = multiRun
-          ? textFill(ctx, st, x + item.width / 2, cy, Math.max(1, item.width), line.h)
-          : textFill(ctx, st, gx, gy, widest, blockH);
-        drawStyledText(ctx, item.text, x, cy, item.fs, st, fill);
+        const block = multiRun
+          ? { x: x + item.width / 2, y: cy, w: Math.max(1, item.width), h: line.h }
+          : { x: gx, y: gy, w: widest, h: blockH };
+        visit(item, x, cy, block);
         x += item.width;
       }
       ly += line.h;
     }
     y += part.top + blockH;
   }
+
+}
+
+function measureLayoutInk(ctx, r, lay) {
+  const [cx, cy] = boxCenter(r.box);
+  const off = regionTextOffset(r);
+  const baseX = cx + off.dx, baseY = lay.area.y + lay.area.h / 2 + off.dy;
+  const shape = regionShape(r);
+  const skewX = Math.tan(degRad(r.skewX)), skewY = Math.tan(degRad(r.skewY));
+  const angle = regionTextAngle(r);
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  let outsideX = false, outsideY = false;
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  visitTextRuns(r, lay, (item, x, y) => {
+    if (!item.text.trim()) return;
+    ctx.font = fontString(item.fs, item.style);
+    const m = ctx.measureText(item.text);
+    const outline = state.style.outline || item.style.outlineColor ? Math.max(1.5, item.fs * 0.12) / 2 : 0;
+    const pad = outline + (item.style.glow ? item.fs * 0.55 : 0);
+    const x0 = x - (m.actualBoundingBoxLeft ?? 0) - pad;
+    const x1 = x + (m.actualBoundingBoxRight ?? m.width) + pad;
+    const y0 = y - (m.actualBoundingBoxAscent ?? item.fs / 2) - pad;
+    const y1 = y + (m.actualBoundingBoxDescent ?? item.fs / 2) + pad;
+    for (const [u,v] of [[x0,y0],[x1,y0],[x1,y1],[x0,y1]]) {
+      const [dx,dy] = rotPoint(u + skewX*v, v + skewY*u, 0, 0, angle);
+      const px = baseX + dx, py = baseY + dy;
+      outsideX ||= px < r.box.x || px > r.box.x+r.box.w;
+      outsideY ||= py < r.box.y || py > r.box.y+r.box.h;
+      if (!pointInPoly(px,py,shape)) outsideX = true;
+      const [fx,fy] = rotPoint(px,py,cx,cy,Number(r.rot)||0);
+      left = Math.min(left,fx); right = Math.max(right,fx);
+      top = Math.min(top,fy); bottom = Math.max(bottom,fy);
+    }
+  });
   ctx.restore();
+  return { bounds: Number.isFinite(left) ? {x:left,y:top,w:right-left,h:bottom-top} : null, outsideX, outsideY };
 }
 
 // One part of the bubble text rendered as styled HTML (editor overlay).
@@ -3354,7 +3442,7 @@ function paintPage(ctx, page, forExport = false, opts = {}) {
     const srcTop = cumBefore(k);
     const shift = srcTop - dstTop;
     for (const r of srcPage.regions) {
-      if (!canRenderTextBox(srcPage, r)) continue;
+      if ((r.source === 'ocr' && !r.moved) || !canRenderTextBox(srcPage, r)) continue;
       const cTop = srcTop + r.box.y;
       const cBottom = cTop + r.box.h;
       if (cBottom <= dstTop || cTop >= dstTop + page.height) continue;
@@ -3625,6 +3713,7 @@ function applyFontSize(page, region, el) {
   // between grapheme clusters; 'word' uses normal CSS wrapping (same tokens as
   // the canvas layout).
   t.style.whiteSpace = lay.wrap === 'nowrap' ? 'pre' : 'pre-wrap';
+  t.style.textWrap = region.layoutSource && lay.wrap === 'word' ? 'balance' : '';
   t.style.overflowWrap = lay.wrap === 'grapheme' ? 'anywhere' : 'normal';
   t.style.wordBreak = lay.wrap === 'grapheme' ? 'break-all' : 'normal';
   // Same top room as the canvas draw, so Thai top vowels/tones are not clipped.
@@ -4283,7 +4372,13 @@ async function translatePickedBox(page, box) {
   const cr = cropRectFor(page, box);
   const num2 = (v) => (Number.isFinite(+v) ? +v : 0);
   const ocrBox = { ...box };
+  const ocrSource = {
+    pageId: page.id,
+    slice: { index: chunk.index, x: chunk.x, y: chunk.y, w: chunk.w, h: chunk.h },
+    inputBox: raw.box.map(Number),
+  };
   let shape = null;
+  let mappingIssue = null;
   if (Array.isArray(raw.shape) && raw.shape.length >= 3) {
     const pts = raw.shape
       .filter((p) => Array.isArray(p) && p.length >= 2)
@@ -4583,6 +4678,7 @@ function reviewLabel(page, b) {
   if (b.quality === QUALITY.STALE) return 'ต้องตรวจสอบใหม่';
   if (b.status !== CLEAN_STATUS.APPLIED) return CLEAN_STATUS_LABEL[b.status] || 'ยังไม่ได้คลีน';
   if (approved(page, b)) return 'ยืนยันผลคลีนแล้ว';
+  if (b.result?.glyphReview?.inside || b.result?.glyphReview?.outsideGeometry) return 'คลีนแล้ว — ควรตรวจตัวอักษรตกค้าง';
   return b.quality === QUALITY.REJECTED ? 'ไม่ผ่าน · คลีนใหม่' : 'คลีนแล้ว — รอตรวจสอบ';
 }
 
@@ -4625,10 +4721,12 @@ function draftControls(page, r, container) {
   status.textContent = boxes.filter(Boolean).map(b => reviewLabel(page, b)).join(' / ')
     || (r.independent ? 'ข้อความอิสระ' : 'ยังไม่ได้คลีน');
   container.append(status);
-  if (r.layoutSource === 'ocr-fallback') {
+  if (r.mappingIssue || r.layoutSource === 'ocr-fallback') {
     const hint = document.createElement('div');
     hint.className = 'cb-info';
-    hint.textContent = 'ใช้กรอบ OCR · ตรวจตำแหน่งและขนาดข้อความ';
+    hint.textContent = r.mappingIssue === 'outline-ocr-disjoint'
+      ? 'กรอบ OCR ไม่ตรงกับเส้นขอบ · ตรวจตำแหน่งก่อนแก้กรอบคลีน'
+      : 'ใช้กรอบ OCR · ตรวจตำแหน่งและขนาดข้อความ';
     container.append(hint);
   }
   for (const b of boxes.filter(Boolean)) {
@@ -6267,13 +6365,38 @@ function initializeOcrTypography(page, r, cleaningBox) {
   // existing overflow warning rather than silently shrinking the text.
   const min = r.layoutSource === 'ocr-fallback' ? Math.max(AUTO_FIT_LIMITS.MIN_PX, state.style.fontSize)
     : AUTO_FIT_LIMITS.MIN_PX;
-  r.fontSize = clamp(Math.floor(fitted.base / size), min, AUTO_FIT_LIMITS.MAX_PX);
+  // Prefer a dialogue size that leaves room for two lines in this bubble.
+  // This avoids inflating one-word replies just because the bubble is large.
+  const ceiling = dialogue ? area.h / (2 * lineHeightFor(r) + TOP_MARK) : Infinity;
+  r.fontSize = clamp(Math.floor(Math.min(fitted.base, ceiling) / size), min, AUTO_FIT_LIMITS.MAX_PX);
+  for (let attempt = 0; attempt < 4 && r.fontSize > min; attempt++) {
+    if (!layoutText(mctx, r.translation, r, state.lang).overflow.any) break;
+    r.fontSize = Math.max(min, Math.floor(r.fontSize * 0.9));
+  }
+}
+
+function retryUnoutlinedWhiteBubble(page, old, incoming) {
+  if (!incoming.shape || incoming.glow || incoming.kind !== 'speech') return;
+  const b = page.cleaningBoxes.find(box => box.legacyRegionId === old.id);
+  if (!b || b.status !== CLEAN_STATUS.BLOCKED || !b.reasons.includes('no-bubble-boundary') ||
+      b.polygon || b.result || b.reverted || b.settings.place !== 'auto' || b.settings.shapeStyle !== 'auto') return;
+  const oldBox = old.ocrBox;
+  if (!oldBox || ['x','y','w','h'].some(key => Math.abs(b.box[key] - oldBox[key]) > 0.01)) return;
+  // New OCR geometry may recover a missed white bubble, but a translated
+  // text layout can never enlarge the area authorized for this retry.
+  const {x,y,w,h} = b.box;
+  if (!incoming.shape.every(([u,v]) => u >= x-1e-6 && u <= x+w+1e-6 && v >= y-1e-6 && v <= y+h+1e-6)) return;
+  const probe = { ...b, polygon:incoming.shape, shapeFrac:shapeFractions(incoming.shape,b.box), _spec:null };
+  const guard = inspectBox(page,probe);
+  if (guard.status !== 'verified' || Math.min(...guard.color) < 210 || Math.max(...guard.color) - Math.min(...guard.color) > 15) return;
+  updateCleaningBox(page,b.id,{polygon:probe.polygon,shapeFrac:probe.shapeFrac,pendingApply:true,
+    status:CLEAN_STATUS.PENDING,reasons:[]});
 }
 
 function storeTranslation(page, regions, partial) {
   const previous = page.regions.filter(r => r.source !== 'manual');
   const sameRegion = (old, incoming) => {
-    if (!old.original || old.original !== incoming.original) return false;
+    if (!old.original || normalizeOcrIdentity(old.original) !== normalizeOcrIdentity(incoming.original)) return false;
     const a = old.ocrBox || old.box;
     const b = incoming.ocrBox;
     const w = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
@@ -6290,12 +6413,15 @@ function storeTranslation(page, regions, partial) {
       return region;
     }
     matched.add(old.id);
+    if (region.translation) retryUnoutlinedWhiteBubble(page, old, region);
     if (region.translation) {
       if (old.translation !== region.translation) old.parts = null;
       old.translation = region.translation;
       old.translationStatus = 'translated';
     }
     old.ocrBox = region.ocrBox;
+    old.ocrSource = region.ocrSource;
+    old.mappingIssue = region.mappingIssue;
     return old;
   });
   page.regions = [...page.regions.filter(r => r.source === 'manual' || partial && !matched.has(r.id)), ...incoming];
@@ -6354,21 +6480,42 @@ async function cleanAfterTranslation(page, boxes) {
 
 // Overlap crops can contain a partial bubble and then a complete observation
 // of the same text. Keep the stronger observation without combining outlines.
+function normalizeOcrIdentity(text) {
+  return text.normalize('NFC').replace(/\s+/gu, '');
+}
+
 function collectChunkRegion(regions, region, chunk, pageHeight) {
   const ocr = region.ocrBox;
   const top = chunk.y > 0 ? region.box.y - chunk.y : Infinity;
   const bottom = chunk.y + chunk.h < pageHeight
     ? chunk.y + chunk.h - region.box.y - region.box.h : Infinity;
   const candidate = { region, index: chunk.index, clearance: Math.min(top, bottom) };
-  const duplicate = region.original && chunk.index > 0 ? regions.findIndex(old => {
-    if (old.index !== chunk.index - 1 || old.region.original !== region.original) return false;
+  const source = normalizeOcrIdentity(region.original);
+  const matches = source && chunk.index > 0 ? regions.filter(old => {
+    if (old.index !== chunk.index - 1 || normalizeOcrIdentity(old.region.original) !== source) return false;
     const b = old.region.ocrBox;
     const w = Math.min(b.x + b.w, ocr.x + ocr.w) - Math.max(b.x, ocr.x);
     const h = Math.min(b.y + b.h, ocr.y + ocr.h) - Math.max(b.y, ocr.y);
     return w > 0 && h > 0 && w * h >= 0.8 * Math.min(b.w * b.h, ocr.w * ocr.h);
-  }) : -1;
-  if (duplicate === -1) regions.push(candidate);
-  else if (candidate.clearance > regions[duplicate].clearance) regions[duplicate] = candidate;
+  }) : [];
+  if (matches.length !== 1) {
+    if (matches.length > 1) region.mappingIssue = 'ambiguous-slice-match';
+    regions.push(candidate);
+    return;
+  }
+  const old = matches[0];
+  if (candidate.clearance <= old.clearance) {
+    if (!old.region.translation && region.translation) {
+      old.region.translation = region.translation;
+      old.region.parts = region.parts;
+    }
+    return;
+  }
+  if (!region.translation && old.region.translation) {
+    region.translation = old.region.translation;
+    region.parts = old.region.parts;
+  }
+  Object.assign(old, candidate);
 }
 
 async function translatePage(page) {
@@ -6534,6 +6681,49 @@ async function translateAll() {
 /* =========================================================
    Downloads
    ========================================================= */
+
+function exportDiagnostics() {
+  const numericBox = b => b && [b.x,b.y,b.w,b.h].every(Number.isFinite)
+    ? {x:b.x,y:b.y,w:b.w,h:b.h} : null;
+  const pages = state.pages.map(page => {
+    const textBoxes = new Map(page.textBoxes.map(box => [box.legacyRegionId, box]));
+    return {
+      pageId: page.id, width: page.width, height: page.height,
+      regions: page.regions.map(r => {
+        const layout = layoutText(mctx, r.translation, r, state.lang, true);
+        const cleaning = page.cleaningBoxes.filter(b => dependencies(page,r).includes(b.id));
+        const source = r.ocrSource;
+        const slice = source?.slice;
+        return {
+          regionId: r.id,
+          slice: slice ? {index:slice.index,...numericBox(slice),sourcePageId:source.pageId} : null,
+          rawOcrGeometry: source?.inputBox?.every(Number.isFinite) ? source.inputBox.slice(0,4) : null,
+          normalizedOcrGeometry: numericBox(r.ocrBox),
+          mapping: {textBoxId:textBoxes.get(r.id)?.id ?? null, hasTranslation:Boolean(r.translation?.trim()),
+            issue:r.mappingIssue ?? null},
+          bubbleGeometry: cleaning[0]?.polygon?.map(([x,y]) => [x,y]) ?? null,
+          cleaningBoxes: cleaning.map(b => ({
+            id:b.id, box:numericBox(b.box), status:b.status, quality:b.quality,
+            failureReasons:(b.reasons || []).filter(reason => /^[a-z][a-z-]{2,40}$/.test(reason)),
+            residual:b.result?.glyphReview ? {
+              inside:b.result.glyphReview.inside, outsideGeometry:b.result.glyphReview.outsideGeometry,
+            } : null,
+          })),
+          textBoxGeometry: numericBox(r.box),
+          fontSize:layout.userFontSize, effectiveFontSize:layout.effectiveFontSize,
+          // Record the wrap decisions without duplicating dialogue or any
+          // free-text input. All values are measured in original pixels.
+          wrappedLines:layout.lines.map(line => ({width:line.width, height:line.h,
+            graphemes:splitGraphemes(line.items.map(item => item.text).join('')).length})),
+          textBounds:layout.ink.bounds, overflow:layout.overflow.any,
+          layoutStatus:r.mappingIssue || layout.overflow.any ? 'needs-layout-review' : 'fits',
+        };
+      }),
+    };
+  });
+  downloadBlob(new Blob([JSON.stringify({applicationVersion:'1.0.0 / 5.0.25',pages},null,2)],
+    {type:'application/json'}),'manga-layout-diagnostics.json');
+}
 
 function triggerDownload(href, filename) {
   const a = document.createElement('a');
@@ -7133,6 +7323,10 @@ function bindEvents() {
   els.downloadPageBtn.addEventListener('click', () => {
     els.exportMenu.hidden = !els.exportMenu.hidden;
     if (!els.exportMenu.hidden) renderExportPageList();
+  });
+  $('#exportDiagnosticsBtn').addEventListener('click', () => {
+    els.exportMenu.hidden = true;
+    if (state.pages.length) exportDiagnostics();
   });
   els.exportPngBtn.addEventListener('click', () => {
     els.exportMenu.hidden = true;

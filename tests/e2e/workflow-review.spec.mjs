@@ -652,6 +652,66 @@ test('P24 keeps the complete bubble at a long-page OCR seam', async ({page}) => 
   expect(errors).toEqual([]);
 });
 
+test('P25 keeps translation ownership on reordered OCR and exports only diagnostic fields', async ({page}) => {
+  const {api,errors}=await setup(page);
+  const first = {...sample, original:'同じ', translation:'ข้อความกล่องแรก',
+    box:[160,210,250,330], shape:[[690,510],[920,510],[920,770],[690,770]]};
+  const second = {...sample, original:'同じ', translation:'ข้อความกล่องสอง',
+    box:[700,530,910,790], shape:null};
+  api.regions=[first,second];
+  const run=async()=>{
+    await page.click('#retranslateBtn');
+    await page.waitForFunction(()=>__mts.currentPage().status === 'done');
+  };
+  await run();
+  await expect(page.locator(overlay)).toHaveText([first.translation,second.translation]);
+  const idByX = () => page.evaluate(() => Object.fromEntries(__mts.currentPage().regions.map(r=>[r.ocrBox.x,r.id])));
+  const ids=await idByX();
+  await expect(page.locator('.bl-item').first()).toContainText('กรอบ OCR ไม่ตรงกับเส้นขอบ');
+  expect(await page.evaluate(() => __mts.currentPage().cleaningBoxes[0].polygon)).toBeNull();
+  equalPixels(await png(page),PNG.sync.read(fs.readFileSync(FIXTURES.page)));
+  api.regions=[{...second, translation:'สองใหม่'},{...first, translation:'หนึ่งใหม่'}];
+  await run();
+  await expect(page.locator(overlay)).toHaveText(['สองใหม่','หนึ่งใหม่']);
+  expect(await idByX()).toEqual(ids);
+  await page.evaluate(() => { __mts.state.tempApiKey = 'secret-test-value-for-export'; });
+  const data=(await download(page,'#exportDiagnosticsBtn')).toString();
+  expect(data).not.toContain('secret-test-value-for-export');
+  expect(data).not.toMatch(/api.?key|authorization|data:image|providererror|envVar/i);
+  const diagnostic=JSON.parse(data);
+  expect(diagnostic.pages[0].regions).toEqual([
+    expect.objectContaining({regionId:ids[280],rawOcrGeometry:second.box,
+      mapping:expect.objectContaining({hasTranslation:true}),slice:expect.objectContaining({y:0,w:400,h:300})}),
+    expect.objectContaining({regionId:ids[64],rawOcrGeometry:first.box,
+      mapping:expect.objectContaining({issue:'outline-ocr-disjoint'}),layoutStatus:'needs-layout-review',
+      wrappedLines:expect.any(Array),textBounds:expect.objectContaining({x:expect.any(Number)})}),
+  ]);
+  expect(errors).toEqual([]);
+});
+
+test('P25 retries a previously blocked white bubble only after OCR supplies a verified outline', async ({page}) => {
+  const {api,errors}=await setup(page);
+  const run=async()=>{
+    await page.click('#retranslateBtn');
+    await page.waitForFunction(()=>__mts.currentPage().status === 'done');
+  };
+  api.regions=[{...sample,shape:null}];
+  await run();
+  expect(await info(page)).toMatchObject({status:'blocked',reasons:['no-bubble-boundary']});
+  equalPixels(await png(page),PNG.sync.read(fs.readFileSync(FIXTURES.page)));
+  const typography=()=>page.evaluate(()=>{
+    const p=__mts.currentPage(), r=p.regions[0];
+    return {id:r.id,box:r.box,font:r.fontSize};
+  });
+  const before=await typography();
+  api.regions=[sample];
+  await run();
+  expect(await info(page)).toMatchObject({status:'applied',approval:null});
+  expect(await typography()).toEqual(before);
+  equalPixels(await png(page),cleanFixture());
+  expect(errors).toEqual([]);
+});
+
 function annotation(name, file = manual) {
   const {region:r} = read(file).find(t=>t.name===name);
   const {x,y,w,h}=r.box;
